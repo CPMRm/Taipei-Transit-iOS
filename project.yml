@@ -1,0 +1,62 @@
+name: TaipeiTransit
+options:
+  bundleIdPrefix: com.cpmrm
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  TaipeiTransit:
+    type: application
+    platform: iOS
+    sources:
+      - path: TaipeiTransit
+      - path: Shared/TransitActivityAttributes.swift
+    dependencies:
+      - target: TaipeiTransitWidgets
+        embed: true
+    info:
+      path: TaipeiTransit/Info.plist
+      properties:
+        CFBundleDisplayName: 雙北交通
+        UILaunchScreen: {}
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSLocationWhenInUseUsageDescription: 用於顯示你的位置並標示附近的公車站牌、捷運站與 YouBike 站點。
+        NSSupportsLiveActivities: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.cpmrm.TaipeiTransit
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents: true
+  TaipeiTransitWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: TaipeiTransitWidgets
+      - path: Shared/TransitActivityAttributes.swift
+    info:
+      path: TaipeiTransitWidgets/Info.plist
+      properties:
+        CFBundleDisplayName: 雙北交通小工具
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.cpmrm.TaipeiTransit.Widgets
+        TARGETED_DEVICE_FAMILY: "1"
+        SKIP_INSTALL: true
+schemes:
+  TaipeiTransit:
+    build:
+      targets:
+        TaipeiTransit: all
+    archive:
+      config: Release
