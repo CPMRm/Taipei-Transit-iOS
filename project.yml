@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.0.3"
-    CURRENT_PROJECT_VERSION: "4"
+    MARKETING_VERSION: "1.0.4"
+    CURRENT_PROJECT_VERSION: "5"
 targets:
   TaipeiTransit:
     type: application
@@ -30,6 +30,10 @@ targets:
           - UIInterfaceOrientationPortrait
         NSLocationWhenInUseUsageDescription: 用於顯示你的位置並標示附近的公車站牌、捷運站與 YouBike 站點。
         NSSupportsLiveActivities: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.cpmrm.TaipeiTransit
+            CFBundleURLSchemes:
+              - taipeitransit
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.cpmrm.TaipeiTransit
