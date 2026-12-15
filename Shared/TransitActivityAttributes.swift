@@ -24,4 +24,6 @@ struct TransitActivityAttributes: ActivityAttributes {
     var subtitle: String
     /// 線色／主題色 hex（只用小圓點小面積）
     var colorHex: String
+    /// 點動態島／鎖定畫面後要開啟的 App 內頁面（taipeitransit://...）
+    var deepLinkURL: String? = nil
 }
