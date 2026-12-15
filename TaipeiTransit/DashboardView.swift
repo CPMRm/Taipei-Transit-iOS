@@ -26,14 +26,15 @@ struct DashboardView: View {
     @State private var metroGroup: MetroStationGroup?
     @State private var metroNext: [NextTrain] = []
     @State private var metroError: String?
-    @State private var nearbyBikes: [(station: BikeStation, distance: Double,
-                                      availability: BikeAvailability?)] = []
+    @State private var nearbyBikes: [NearbyBikeItem] = []
     @State private var bikeError: String?
+    @State private var bikeAvailabilityFailed = false
     @State private var busAlerts: [AlertEntry] = []
     @State private var metroAlerts: [MetroAlert] = []
     @State private var alertsLoaded = false
     @State private var alertsFailed = false
     @State private var metroAlertsFailed = false
+    @State private var alertsExpanded = false
     @State private var liveActivityMessage: String?
     @State private var lastUpdated: Date?
 
@@ -356,10 +357,25 @@ struct DashboardView: View {
             } else if nearbyBikes.isEmpty {
                 loadingCard(locationManager.location == nil ? "定位中…" : "尋找附近站點中…")
             } else {
-                ForEach(nearbyBikes, id: \.station.id) { item in
+                ForEach(nearbyBikes) { item in
                     BikeStationRow(station: item.station, distance: item.distance,
                                    availability: item.availability,
+                                   availabilityFailed: bikeAvailabilityFailed,
                                    lowThreshold: bikeLowThreshold, palette: palette)
+                }
+                if bikeAvailabilityFailed {
+                    HStack(spacing: 8) {
+                        Text("站點已載入，車數暫時無法取得")
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryText)
+                        Button("重試車數") {
+                            Task { await loadNearbyBikes() }
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(palette.accent)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 4)
                 }
             }
         }
@@ -399,17 +415,94 @@ struct DashboardView: View {
                         .foregroundStyle(palette.secondaryText)
                 }
             } else {
-                ForEach(metroAlerts) { alert in
-                    WarningCard(systemImage: "tram.fill", title: alert.title,
-                                message: alert.description, palette: palette)
+                let alerts = homeAlerts
+                let visible = alertsExpanded ? alerts : Array(alerts.prefix(3))
+                ForEach(visible) { alert in
+                    alertCard(alert)
                 }
-                ForEach(busAlerts) { alert in
-                    WarningCard(systemImage: "bus.fill",
-                                title: alert.Title ?? "公車營運通告",
-                                message: alert.Description ?? "", palette: palette)
+                if alerts.count > 3 {
+                    Button {
+                        withAnimation { alertsExpanded.toggle() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(alertsExpanded ? "收合通告"
+                                 : "查看全部通告（共 \(alerts.count) 則）")
+                            Image(systemName: alertsExpanded
+                                  ? "chevron.up" : "chevron.down")
+                                .font(.caption.weight(.bold))
+                        }
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(palette.accent)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .cardSurface(palette, cornerRadius: 16)
+                }
+                if metroAlertsFailed {
+                    Text("捷運通告暫時無法取得（公車通告正常）")
+                        .font(.caption)
+                        .foregroundStyle(palette.secondaryText)
                 }
             }
         }
+    }
+
+    /// 首頁通告合併清單：標題與內文重複時只留標題，避免同一句話顯示兩次
+    private struct HomeAlert: Identifiable {
+        var id: String
+        var systemImage: String
+        var title: String
+        var message: String
+    }
+
+    private var homeAlerts: [HomeAlert] {
+        var result: [HomeAlert] = []
+        for alert in metroAlerts {
+            let title = alert.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let message = alert.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            result.append(HomeAlert(id: "metro|" + alert.id, systemImage: "tram.fill",
+                                    title: title.isEmpty ? "捷運營運通告" : title,
+                                    message: message == title ? "" : message))
+        }
+        for alert in busAlerts {
+            let title = (alert.Title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let message = (alert.Description ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            result.append(HomeAlert(id: "bus|" + alert.id + title,
+                                    systemImage: "bus.fill",
+                                    title: title.isEmpty ? "公車營運通告" : title,
+                                    message: message == title ? "" : message))
+        }
+        return result
+    }
+
+    /// 通告卡：中性卡片色跟其他區塊一致，不用橘色大面積
+    private func alertCard(_ alert: HomeAlert) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: alert.systemImage)
+                .font(.body.weight(.bold))
+                .foregroundStyle(palette.accent)
+                .frame(width: 38, height: 38)
+                .background(palette.accentSoft)
+                .clipShape(Circle())
+            VStack(alignment: .leading, spacing: 3) {
+                Text(alert.title)
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(palette.primaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !alert.message.isEmpty {
+                    Text(alert.message)
+                        .font(.footnote)
+                        .foregroundStyle(palette.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardSurface(palette, cornerRadius: 16)
     }
 
     private func loadingCard(_ text: String) -> some View {
@@ -432,6 +525,8 @@ struct DashboardView: View {
     // MARK: 載入（即時資料每次打 API）
 
     private func loadAll() async {
+        // 順序：通勤 ETA → 附近（YouBike 先於捷運）→ 通告最後，
+        // 避免首次啟動一堆請求同時撞 TDX 限流、YouBike 先失敗
         await loadPinETA()
         await loadNearby()
         await loadAlerts()
@@ -467,73 +562,60 @@ struct DashboardView: View {
     }
 
     private func loadNearby() async {
+        guard locationManager.location != nil else { return }
+        // YouBike 先載（spatial 小查詢），再載捷運，請求錯開避免撞限流
+        if showBike { await loadNearbyBikes() }
+        if showMetro { await loadNearbyMetro() }
+        lastUpdated = Date()
+    }
+
+    private func loadNearbyBikes() async {
+        guard let location = locationManager.location else { return }
+        let load = await TransitAPI.shared.nearbyBikes(
+            latitude: location.coordinate.latitude,
+            longitude: location.coordinate.longitude,
+            radiusMeters: nearbyRadius * 2, limit: 3)
+        if load.stationFetchFailed {
+            if nearbyBikes.isEmpty {
+                bikeError = "附近 YouBike 載入失敗（資料來源忙碌）。"
+            }
+            return
+        }
+        nearbyBikes = load.items
+        bikeAvailabilityFailed = load.availabilityFailed
+        bikeError = nil
+        lastUpdated = Date()
+    }
+
+    private func loadNearbyMetro() async {
         guard let location = locationManager.location else { return }
         let latitude = location.coordinate.latitude
         let longitude = location.coordinate.longitude
-
-        // 附近捷運：站名清單本機算距離，下一班即時打 API
-        if showMetro {
-            do {
-                let result = try await TransitAPI.shared.metroStations()
-                let nearby = TransitAPI.nearby(result.items, latitude: latitude,
-                                               longitude: longitude,
-                                               radiusMeters: 5000, limit: 1) { $0.coordinate }
-                if let first = nearby.first {
-                    nearestMetro = (station: first.item, distance: first.distance)
-                    let sameName = result.items.filter { $0.name == first.item.name }
-                    metroGroup = MetroStationGroup(name: first.item.name,
-                                                   stations: sameName)
-                    let trains = try await TransitAPI.shared.nextTrains(
-                        system: first.item.system, stationID: first.item.stationID,
-                        countPerDirection: 1)
-                    // 每方向一班，依等待時間排序
-                    metroNext = trains.sorted {
-                        ($0.waitMinutes ?? Int.max) < ($1.waitMinutes ?? Int.max)
-                    }
-                    metroError = nil
+        do {
+            let result = try await TransitAPI.shared.metroStations()
+            let nearby = TransitAPI.nearby(result.items, latitude: latitude,
+                                           longitude: longitude,
+                                           radiusMeters: 5000, limit: 1) { $0.coordinate }
+            if let first = nearby.first {
+                nearestMetro = (station: first.item, distance: first.distance)
+                let sameName = result.items.filter { $0.name == first.item.name }
+                metroGroup = MetroStationGroup(name: first.item.name,
+                                               stations: sameName)
+                let trains = try await TransitAPI.shared.nextTrains(
+                    system: first.item.system, stationID: first.item.stationID,
+                    countPerDirection: 1)
+                // 每方向一班，依等待時間排序
+                metroNext = trains.sorted {
+                    ($0.waitMinutes ?? Int.max) < ($1.waitMinutes ?? Int.max)
                 }
-            } catch {
-                if nearestMetro == nil {
-                    metroError = (error as? LocalizedError)?.errorDescription
-                        ?? "附近捷運查詢失敗，請稍後再試"
-                }
+                metroError = nil
+            }
+        } catch {
+            if nearestMetro == nil {
+                metroError = (error as? LocalizedError)?.errorDescription
+                    ?? "附近捷運查詢失敗，請稍後再試"
             }
         }
-
-        // 附近 YouBike：清單本機算距離，車數即時打 API
-        if showBike {
-            do {
-                var found: [(station: BikeStation, distance: Double)] = []
-                for city in City.allCases {
-                    let result = try await TransitAPI.shared.bikeStations(city: city)
-                    found += TransitAPI.nearby(result.items, latitude: latitude,
-                                               longitude: longitude,
-                                               radiusMeters: nearbyRadius * 2,
-                                               limit: 6) { $0.coordinate }
-                        .map { (station: $0.item, distance: $0.distance) }
-                }
-                found = Array(found.sorted { $0.distance < $1.distance }.prefix(3))
-                var availabilityByCity: [String: [String: BikeAvailability]] = [:]
-                for city in City.allCases {
-                    let uids = found.filter { $0.station.cityRaw == city.rawValue }
-                        .map { $0.station.stationUID }
-                    if !uids.isEmpty {
-                        availabilityByCity[city.rawValue] =
-                            try await TransitAPI.shared.bikeAvailability(city: city, uids: uids)
-                    }
-                }
-                nearbyBikes = found.map { item in
-                    (station: item.station, distance: item.distance,
-                     availability: availabilityByCity[item.station.cityRaw]?[item.station.stationUID])
-                }
-                bikeError = nil
-            } catch {
-                if nearbyBikes.isEmpty {
-                    bikeError = "附近 YouBike 載入失敗（資料來源忙碌）。"
-                }
-            }
-        }
-        lastUpdated = Date()
     }
 
     private func loadAlerts() async {

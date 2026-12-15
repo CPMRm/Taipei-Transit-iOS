@@ -350,12 +350,8 @@ struct WarningCard: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.warningSoft)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(palette.warning.opacity(0.45), lineWidth: 1)
-        )
+        // 中性卡片色，警告只靠圖示顏色表達，不鋪橘色大面積
+        .cardSurface(palette, cornerRadius: 16)
     }
 }
 
@@ -444,11 +440,6 @@ struct RetryErrorCard: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 6)
-        .background(palette.warningSoft)
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(palette.warning.opacity(0.45), lineWidth: 1)
-        )
+        .cardSurface(palette, cornerRadius: 16)
     }
 }

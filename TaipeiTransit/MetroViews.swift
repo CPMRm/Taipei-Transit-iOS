@@ -390,12 +390,12 @@ struct MetroStationView: View {
     @State private var lines: [MetroLine] = []
     @State private var nextTrains: [NextTrain] = []
     @State private var firstLastRows: [FirstLastRow] = []
-    @State private var nearbyBikes: [(station: BikeStation, distance: Double,
-                                      availability: BikeAvailability?)] = []
+    @State private var nearbyBikes: [NearbyBikeItem] = []
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var firstLastError: String?
     @State private var bikesError: String?
+    @State private var bikesAvailabilityFailed = false
     @State private var liveActivityMessage: String?
     @State private var lastUpdated: Date?
 
@@ -691,13 +691,28 @@ struct MetroStationView: View {
             } else if nearbyBikes.isEmpty && !isLoading {
                 EmptyHintCard(systemImage: "bicycle",
                               title: "附近查無 YouBike 站",
-                              message: "車站周邊 \(nearbyRadius * 2) 公尺內沒有站點，或站名清單還在載入。",
+                              message: "車站周邊 1 公里內沒有站點。",
                               palette: palette)
             } else {
-                ForEach(nearbyBikes, id: \.station.id) { item in
+                ForEach(nearbyBikes) { item in
                     BikeStationRow(station: item.station, distance: item.distance,
                                    availability: item.availability,
+                                   availabilityFailed: bikesAvailabilityFailed,
                                    lowThreshold: bikeLowThreshold, palette: palette)
+                }
+                if bikesAvailabilityFailed {
+                    HStack(spacing: 8) {
+                        Text("站點已載入，車數暫時無法取得")
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryText)
+                        Button("重試車數") {
+                            Task { await loadNearbyBikes() }
+                        }
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(palette.accent)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 4)
                 }
             }
         }
@@ -747,36 +762,18 @@ struct MetroStationView: View {
             nearbyBikes = []
             return
         }
-        do {
-            var found: [(station: BikeStation, distance: Double)] = []
-            for city in City.allCases {
-                let result = try await TransitAPI.shared.bikeStations(city: city)
-                found += TransitAPI.nearby(result.items,
-                                           latitude: coordinate.latitude,
-                                           longitude: coordinate.longitude,
-                                           radiusMeters: nearbyRadius * 2,
-                                           limit: 8) { $0.coordinate }
-                    .map { (station: $0.item, distance: $0.distance) }
-            }
-            found = Array(found.sorted { $0.distance < $1.distance }.prefix(4))
-            var availabilityByCity: [String: [String: BikeAvailability]] = [:]
-            for city in City.allCases {
-                let uids = found.filter { $0.station.cityRaw == city.rawValue }
-                    .map { $0.station.stationUID }
-                if !uids.isEmpty {
-                    availabilityByCity[city.rawValue] =
-                        try await TransitAPI.shared.bikeAvailability(city: city, uids: uids)
-                }
-            }
-            nearbyBikes = found.map { item in
-                (station: item.station, distance: item.distance,
-                 availability: availabilityByCity[item.station.cityRaw]?[item.station.stationUID])
-            }
-            bikesError = nil
-        } catch {
+        // spatial 小查詢，不下載全量站名清單；部分成功不整段失敗
+        let load = await TransitAPI.shared.nearbyBikes(
+            latitude: coordinate.latitude, longitude: coordinate.longitude,
+            radiusMeters: nearbyRadius * 2, limit: 4)
+        if load.stationFetchFailed {
             if nearbyBikes.isEmpty {
                 bikesError = "附近 YouBike 載入失敗（資料來源忙碌）。"
             }
+            return
         }
+        nearbyBikes = load.items
+        bikesAvailabilityFailed = load.availabilityFailed
+        bikesError = nil
     }
 }

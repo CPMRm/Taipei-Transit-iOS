@@ -4,12 +4,18 @@ import CoreLocation
 // MARK: - 捷運 / YouBike API（metro-bike-api-tw Worker）
 //
 // 資料新鮮原則（Chang 要求「抓 API 比較穩」）：
-// - 即時資料（LiveBoard、YouBike 車數、通告）不快取，每次顯示／刷新都打 API；
-//   抓不到就丟錯給畫面顯示錯誤＋重試，不拿舊資料假裝最新。
+// - 即時資料（LiveBoard、通告）不快取，每次顯示／刷新都打 API；
+//   YouBike 車數加 45 秒 in-memory 快取避免短時間重複打撞限流（設定頁清快取可清掉），
+//   抓不到就丟錯給畫面顯示錯誤＋重試，不拿舊資料假裝最新（車數快取過期且重抓失敗時
+//   才退回上一份並靠資料時間標示）。
 // - 靜態資料（站名清單、路線、站序、時刻表、班距）快取並設 TTL。
 // - 站名清單另外存一份到 UserDefaults：搜尋在本機即時比對、不逐字打 API，
 //   打字搜尋不會撞限流；快取過期時重新抓，抓失敗先用舊清單並標示 stale。
-// - 429 / 5xx 指數退避重試（最多 2 次），請求節制避免撞 TDX 限流。
+// - 429 / 5xx 指數退避重試（一般最多 2 次、YouBike 車數最多 3 次，退避約 1/2/4 秒+抖動），
+//   請求節制避免撞 TDX 限流。
+// - 附近 YouBike 用 Station spatialFilter nearby 小 payload 查詢，不下載雙北全量站名清單；
+//   全量清單只在使用者搜尋站名時才抓。Availability 的 spatialFilter 會讓 TDX 回 500，
+//   車數一律用 StationUID 批次 filter 查。
 
 enum MetroSystem: String, CaseIterable, Codable {
     case trtc = "TRTC"
@@ -121,6 +127,25 @@ struct BikeAvailability: Identifiable, Hashable {
         if (serviceStatus ?? 1) != 1 { return true }
         return (rentBikes ?? 0) <= lowThreshold || (returnBikes ?? 0) <= lowThreshold
     }
+}
+
+/// 附近 YouBike 一站（站點 + 距離 + 車數，車數可能因忙碌暫缺）
+struct NearbyBikeItem: Identifiable {
+    var station: BikeStation
+    var distance: Double
+    var availability: BikeAvailability?
+    var id: String { station.id }
+}
+
+/// 附近 YouBike 載入結果：部分成功不整段失敗
+struct NearbyBikeLoad {
+    var items: [NearbyBikeItem] = []
+    /// 雙市站點查詢都失敗（且無任何站點）才為 true
+    var stationFetchFailed = false
+    /// 其中一市站點查詢失敗（另一市正常）
+    var partialStationFailure = false
+    /// 站點有抓到、但車數查詢失敗（畫面列站點、車數顯示 --）
+    var availabilityFailed = false
 }
 
 struct StationListResult<T> {
@@ -362,6 +387,7 @@ struct TransitAPI {
     static func clearCache() {
         cacheLock.lock()
         cache.removeAll()
+        availabilityCache.removeAll()
         cacheLock.unlock()
         for key in ["cache.metroStations", "cache.metroStationsAt",
                     "cache.bikeStations.Taipei", "cache.bikeStations.TaipeiAt",
@@ -389,7 +415,8 @@ struct TransitAPI {
 
     /// path 例 "/metro/Station/TRTC"；ttl nil = 即時資料不快取
     private func fetchData(path: String, filter: String? = nil,
-                           spatial: String? = nil, ttl: TimeInterval?) async throws -> Data {
+                           spatial: String? = nil, ttl: TimeInterval?,
+                           maxRetries: Int = 2) async throws -> Data {
         var urlString = "\(baseURL)\(path)?$format=JSON"
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
         if let filter {
@@ -409,7 +436,6 @@ struct TransitAPI {
         request.setValue("ios/1.0", forHTTPHeaderField: "X-TaipeiTransit-Client")
         request.timeoutInterval = 20
 
-        let maxRetries = 2
         var attempt = 0
         while true {
             let (data, response) = try await URLSession.shared.data(for: request)
@@ -433,8 +459,10 @@ struct TransitAPI {
 
     private func fetch<T: Decodable>(_ type: [T].Type, path: String,
                                      filter: String? = nil, spatial: String? = nil,
-                                     ttl: TimeInterval?) async throws -> [T] {
-        let data = try await fetchData(path: path, filter: filter, spatial: spatial, ttl: ttl)
+                                     ttl: TimeInterval?,
+                                     maxRetries: Int = 2) async throws -> [T] {
+        let data = try await fetchData(path: path, filter: filter, spatial: spatial,
+                                       ttl: ttl, maxRetries: maxRetries)
         return try JSONDecoder().decode([T].self, from: data)
     }
 
@@ -823,7 +851,7 @@ struct TransitAPI {
         return nil
     }
 
-    // MARK: YouBike 站名清單（本機搜尋／附近，磁碟快取 12 小時）
+    // MARK: YouBike 全量站名清單（只在搜尋站名時抓，磁碟快取 12 小時）
 
     func bikeStations(city: City, forceRefresh: Bool = false) async throws -> StationListResult<BikeStation> {
         let defaults = UserDefaults.standard
@@ -888,26 +916,160 @@ struct TransitAPI {
         }
     }
 
-    /// 即時車數（不快取，每次打 API；一批最多 24 站，Worker 白名單上限）
+    // MARK: YouBike 車數（45 秒快取 + 加強重試）
+
+    private struct AvailabilityCacheEntry {
+        var value: BikeAvailability
+        var fetchedAt: Date
+    }
+    private static var availabilityCache: [String: AvailabilityCacheEntry] = [:]
+    private static let availabilityCacheTTL: TimeInterval = 45
+
+    /// 即時車數：45 秒內同站不重複打 API；一批最多 24 站（Worker 白名單上限），
+    /// 超過自動分批循序查。重試最多 3 次（退避約 1/2/4 秒+抖動）。
+    /// 重抓失敗時若有上一份快取就退回上一份（畫面有資料時間可辨識），完全沒資料才丟錯。
     func bikeAvailability(city: City, uids: [String]) async throws -> [String: BikeAvailability] {
-        let unique = Array(Set(uids.filter { !$0.isEmpty })).prefix(24)
+        var seen = Set<String>()
+        let unique = uids.filter { !$0.isEmpty && seen.insert($0).inserted }
         guard !unique.isEmpty else { return [:] }
-        let filter = unique.map { "StationUID eq '\($0)'" }.joined(separator: " or ")
-        let entries = try await fetch([BikeAvailabilityEntry].self,
-                                      path: "/bike/Availability/City/\(city.rawValue)",
-                                      filter: filter, ttl: nil)
+
         var result: [String: BikeAvailability] = [:]
-        for entry in entries {
-            guard let uid = entry.StationUID else { continue }
-            result[uid] = BikeAvailability(
-                stationUID: uid, serviceStatus: entry.ServiceStatus,
-                rentBikes: entry.AvailableRentBikes,
-                returnBikes: entry.AvailableReturnBikes,
-                generalBikes: entry.AvailableRentBikesDetail?.GeneralBikes,
-                electricBikes: entry.AvailableRentBikesDetail?.ElectricBikes,
-                updateTime: entry.SrcUpdateTime)
+        var stale: [String: BikeAvailability] = [:]
+        var toFetch: [String] = []
+        Self.cacheLock.lock()
+        for uid in unique {
+            if let entry = Self.availabilityCache["\(city.rawValue)|\(uid)"] {
+                if Date().timeIntervalSince(entry.fetchedAt) < Self.availabilityCacheTTL {
+                    result[uid] = entry.value
+                } else {
+                    stale[uid] = entry.value
+                    toFetch.append(uid)
+                }
+            } else {
+                toFetch.append(uid)
+            }
         }
-        return result
+        Self.cacheLock.unlock()
+        if toFetch.isEmpty { return result }
+
+        do {
+            var index = 0
+            while index < toFetch.count {
+                let chunk = Array(toFetch[index..<min(index + 24, toFetch.count)])
+                index += chunk.count
+                let filter = chunk.map { "StationUID eq '\($0)'" }
+                    .joined(separator: " or ")
+                let entries = try await fetch([BikeAvailabilityEntry].self,
+                                              path: "/bike/Availability/City/\(city.rawValue)",
+                                              filter: filter, ttl: nil, maxRetries: 3)
+                let now = Date()
+                Self.cacheLock.lock()
+                for entry in entries {
+                    guard let uid = entry.StationUID else { continue }
+                    let value = BikeAvailability(
+                        stationUID: uid, serviceStatus: entry.ServiceStatus,
+                        rentBikes: entry.AvailableRentBikes,
+                        returnBikes: entry.AvailableReturnBikes,
+                        generalBikes: entry.AvailableRentBikesDetail?.GeneralBikes,
+                        electricBikes: entry.AvailableRentBikesDetail?.ElectricBikes,
+                        updateTime: entry.SrcUpdateTime)
+                    result[uid] = value
+                    Self.availabilityCache["\(city.rawValue)|\(uid)"] =
+                        AvailabilityCacheEntry(value: value, fetchedAt: now)
+                }
+                Self.cacheLock.unlock()
+            }
+            return result
+        } catch {
+            // 部分成功：新鮮快取 + 上一份舊快取先撐著；一站都沒有才丟錯給畫面
+            for (uid, value) in stale where result[uid] == nil {
+                result[uid] = value
+            }
+            if result.isEmpty { throw error }
+            return result
+        }
+    }
+
+    // MARK: 附近 YouBike（spatial 小查詢，不下載全量清單）
+
+    /// 附近站點 + 車數。站點用 Station spatialFilter nearby（雙市都查、payload 小），
+    /// 半徑至少 1000 公尺；車數用 UID 批次查。任一環節失敗都盡量部分成功：
+    /// 單市失敗不擋另一市、車數失敗照樣回站點（availability 為 nil）。
+    func nearbyBikes(latitude: Double, longitude: Double,
+                     radiusMeters: Int, limit: Int) async -> NearbyBikeLoad {
+        let radius = max(radiusMeters, 1000)
+        let spatial = String(format: "nearby(%.5f,%.5f,%d)", latitude, longitude, radius)
+        let origin = CLLocation(latitude: latitude, longitude: longitude)
+
+        var found: [(station: BikeStation, distance: Double)] = []
+        var successCities = 0
+        var failedCities = 0
+        for city in City.allCases {
+            do {
+                let entries = try await fetch(
+                    [BikeStationEntry].self,
+                    path: "/bike/Station/City/\(city.rawValue)",
+                    spatial: spatial, ttl: 10 * 60)
+                successCities += 1
+                for entry in entries {
+                    guard let uid = entry.StationUID,
+                          let rawName = entry.StationName?.text, !rawName.isEmpty
+                    else { continue }
+                    let station = BikeStation(
+                        cityRaw: city.rawValue, stationUID: uid,
+                        stationID: entry.StationID ?? uid,
+                        name: Self.cleanBikeName(rawName),
+                        address: entry.StationAddress?.text,
+                        capacity: entry.BikesCapacity,
+                        latitude: entry.StationPosition?.PositionLat,
+                        longitude: entry.StationPosition?.PositionLon)
+                    let distance: Double
+                    if let coordinate = station.coordinate {
+                        distance = origin.distance(
+                            from: CLLocation(latitude: coordinate.latitude,
+                                             longitude: coordinate.longitude))
+                    } else {
+                        distance = Double(radius)
+                    }
+                    found.append((station: station, distance: distance))
+                }
+            } catch {
+                failedCities += 1
+                continue
+            }
+        }
+
+        var load = NearbyBikeLoad()
+        load.partialStationFailure = failedCities > 0 && successCities > 0
+        load.stationFetchFailed = successCities == 0
+        if load.stationFetchFailed { return load }
+
+        // 同站去重（雙市邊界可能重複），依距離排序取最近 limit 站
+        var seen = Set<String>()
+        let nearest = found
+            .sorted { $0.distance < $1.distance }
+            .filter { seen.insert($0.station.id).inserted }
+            .prefix(limit)
+
+        var availabilityByID: [String: BikeAvailability] = [:]
+        for city in City.allCases {
+            let uids = nearest.filter { $0.station.cityRaw == city.rawValue }
+                .map { $0.station.stationUID }
+            guard !uids.isEmpty else { continue }
+            do {
+                let result = try await bikeAvailability(city: city, uids: uids)
+                for (uid, value) in result {
+                    availabilityByID["\(city.rawValue)|\(uid)"] = value
+                }
+            } catch {
+                load.availabilityFailed = true
+            }
+        }
+        load.items = nearest.map { item in
+            NearbyBikeItem(station: item.station, distance: item.distance,
+                           availability: availabilityByID[item.station.id])
+        }
+        return load
     }
 
     /// 依距離排序的附近清單（本機清單計算，不打 spatial API，穩定不撞限流）

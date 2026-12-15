@@ -124,7 +124,19 @@ struct BikeFavorite: Identifiable, Hashable, Codable {
     var cityRaw: String     // Taipei / NewTaipei
     var stationUID: String
     var name: String
+    // 站點資訊（新版收藏時一併存，舊收藏解碼為 nil 仍可用）：
+    // 收藏列／詳情不用再下載全量站名清單就能顯示
+    var address: String?
+    var capacity: Int?
+    var latitude: Double?
+    var longitude: Double?
     var id: String { "\(cityRaw)|\(stationUID)" }
+
+    var station: BikeStation {
+        BikeStation(cityRaw: cityRaw, stationUID: stationUID,
+                    stationID: stationUID, name: name, address: address,
+                    capacity: capacity, latitude: latitude, longitude: longitude)
+    }
 }
 
 extension UserStore {
