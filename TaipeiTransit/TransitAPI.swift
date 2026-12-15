@@ -363,10 +363,12 @@ struct TransitAPI {
 
     enum APIError: LocalizedError {
         case badURL
+        case timeout
         case http(Int)
         var errorDescription: String? {
             switch self {
             case .badURL: return "請求網址錯誤"
+            case .timeout: return "資料來源忙碌，請稍後再試"
             case .http(let code) where code == 429:
                 return "資料來源忙碌中，已自動重試仍無回應，請稍候再試"
             case .http(let code) where (500..<600).contains(code):
@@ -413,10 +415,14 @@ struct TransitAPI {
         cache[key] = CacheEntry(data: data, expiresAt: Date().addingTimeInterval(ttl))
     }
 
-    /// path 例 "/metro/Station/TRTC"；ttl nil = 即時資料不快取
+    /// path 例 "/metro/Station/TRTC"；ttl nil = 即時資料不快取。
+    /// 與公車共用 RequestGate 節流（同時最多 2 個）；每次嘗試才佔名額，
+    /// 退避等待時釋放。快取命中不佔名額。
     private func fetchData(path: String, filter: String? = nil,
                            spatial: String? = nil, ttl: TimeInterval?,
-                           maxRetries: Int = 2) async throws -> Data {
+                           maxRetries: Int = 2,
+                           priority: RequestPriority = .normal,
+                           timeout: TimeInterval = 15) async throws -> Data {
         var urlString = "\(baseURL)\(path)?$format=JSON"
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
         if let filter {
@@ -434,35 +440,63 @@ struct TransitAPI {
         var request = URLRequest(url: url)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("ios/1.0", forHTTPHeaderField: "X-TaipeiTransit-Client")
-        request.timeoutInterval = 20
+        request.timeoutInterval = timeout
 
         var attempt = 0
         while true {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 200
-            if (200..<300).contains(statusCode) {
-                if let ttl {
-                    Self.storeCache(data, for: urlString, ttl: ttl)
-                }
-                return data
-            }
-            let retryable = statusCode == 429 || (500..<600).contains(statusCode)
-            guard retryable, attempt < maxRetries else {
-                throw APIError.http(statusCode)
-            }
-            attempt += 1
-            let delay = pow(2.0, Double(attempt - 1)) + Double.random(in: 0...0.5)
-            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             try Task.checkCancellation()
+            try await RequestGate.shared.acquire(priority: priority)
+            let outcome: Result<(Data, URLResponse), Error>
+            do {
+                outcome = .success(try await URLSession.shared.data(for: request))
+            } catch {
+                outcome = .failure(error)
+            }
+            await RequestGate.shared.release()
+
+            switch outcome {
+            case .failure(let error):
+                if error is CancellationError { throw error }
+                if let urlError = error as? URLError, urlError.code == .cancelled {
+                    throw CancellationError()
+                }
+                if let urlError = error as? URLError, urlError.code == .timedOut {
+                    throw APIError.timeout
+                }
+                throw error
+            case .success(let (data, response)):
+                let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 200
+                if (200..<300).contains(statusCode) {
+                    if let ttl {
+                        Self.storeCache(data, for: urlString, ttl: ttl)
+                    }
+                    return data
+                }
+                let retryable = statusCode == 429 || (500..<600).contains(statusCode)
+                guard retryable, attempt < maxRetries else {
+                    throw APIError.http(statusCode)
+                }
+                attempt += 1
+                var delay = pow(2.0, Double(attempt - 1)) + Double.random(in: 0...0.5)
+                if let http = response as? HTTPURLResponse,
+                   let retryAfter = http.value(forHTTPHeaderField: "Retry-After"),
+                   let seconds = TimeInterval(retryAfter.trimmingCharacters(in: .whitespaces)) {
+                    delay = min(max(seconds, 0.5), 5)
+                }
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
         }
     }
 
     private func fetch<T: Decodable>(_ type: [T].Type, path: String,
                                      filter: String? = nil, spatial: String? = nil,
                                      ttl: TimeInterval?,
-                                     maxRetries: Int = 2) async throws -> [T] {
+                                     maxRetries: Int = 2,
+                                     priority: RequestPriority = .normal,
+                                     timeout: TimeInterval = 15) async throws -> [T] {
         let data = try await fetchData(path: path, filter: filter, spatial: spatial,
-                                       ttl: ttl, maxRetries: maxRetries)
+                                       ttl: ttl, maxRetries: maxRetries,
+                                       priority: priority, timeout: timeout)
         return try JSONDecoder().decode([T].self, from: data)
     }
 
@@ -706,7 +740,8 @@ struct TransitAPI {
         var hadSuccess = false
         for system in MetroSystem.allCases {
             do {
-                let data = try await fetchData(path: "/metro/Alert/\(system.rawValue)", ttl: nil)
+                let data = try await fetchData(path: "/metro/Alert/\(system.rawValue)", ttl: nil,
+                                               maxRetries: 1, priority: .low, timeout: 10)
                 let entries: [MetroAlertEntry]
                 if let array = try? JSONDecoder().decode([MetroAlertEntry].self, from: data) {
                     entries = array

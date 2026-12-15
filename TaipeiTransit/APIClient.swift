@@ -1,6 +1,68 @@
 import Foundation
 import CoreLocation
 
+/// 全域請求節流：公車（APIClient）與捷運/YouBike（TransitAPI）共用，
+/// 最多同時 2 個請求打 TDX，其餘排隊，避免自己打自己撞瞬間限流。
+/// 搜尋走高優先插隊（已在飛的請求不搶佔，靠呼叫端取消背景載入騰出名額）。
+/// 排隊中被取消的請求會移出佇列並丟 CancellationError，不會卡住後面的人。
+enum RequestPriority: Int {
+    case high = 0    // 使用者搜尋
+    case normal = 1  // ETA / 下一班 / 車數等即時資料
+    case low = 2     // 附近站牌 / 通告 / 方向推導等背景載入
+}
+
+actor RequestGate {
+    static let shared = RequestGate(limit: 2)
+
+    private let limit: Int
+    private var available: Int
+    private var waiters: [(id: UUID, priority: Int,
+                           continuation: CheckedContinuation<Void, Error>)] = []
+
+    init(limit: Int) {
+        self.limit = limit
+        self.available = limit
+    }
+
+    func acquire(priority: RequestPriority) async throws {
+        if available > 0 && waiters.isEmpty {
+            available -= 1
+            return
+        }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                } else {
+                    waiters.append((id: id, priority: priority.rawValue,
+                                    continuation: continuation))
+                    // 高優先排前面，同優先先到先處理
+                    waiters.sort { $0.priority < $1.priority }
+                }
+            }
+        } onCancel: {
+            Task { await self.removeWaiter(id: id) }
+        }
+    }
+
+    private func removeWaiter(id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = waiters.remove(at: index)
+        waiter.continuation.resume(throwing: CancellationError())
+    }
+
+    func release() {
+        if waiters.isEmpty {
+            available = min(available + 1, limit)
+        } else {
+            // 名額直接交給排隊第一位，available 不變
+            let next = waiters.removeFirst()
+            next.continuation.resume()
+        }
+    }
+}
+
 /// 公車 API：透過既有 Cloudflare Worker（bus-api-tw）proxy 呼叫 TDX。
 /// 即時資料（ETA／車輛）不快取，每次顯示／刷新都真的打 API；
 /// 快取只用在靜態資料（路線／站序／班表）並設 TTL。
@@ -12,10 +74,12 @@ struct APIClient {
 
     enum APIError: LocalizedError {
         case badURL
+        case timeout
         case http(Int)
         var errorDescription: String? {
             switch self {
             case .badURL: return "請求網址錯誤"
+            case .timeout: return "資料來源忙碌，請稍後再試"
             case .http(let code) where code == 429:
                 return "資料來源忙碌中，已自動重試仍無回應，請稍候再試"
             case .http(let code) where (500..<600).contains(code):
@@ -64,9 +128,15 @@ struct APIClient {
         cache[key] = CacheEntry(data: data, expiresAt: Date().addingTimeInterval(ttl))
     }
 
+    /// 所有公車請求都經過 RequestGate 節流（與捷運/YouBike 共用上限 2）。
+    /// 每次嘗試才佔名額，退避等待時釋放，不擋其他請求；
+    /// 快取命中不佔名額。搜尋由呼叫端傳 high 優先、8 秒 timeout、重試 1 次。
     private func fetch<T: Decodable>(_ type: [T].Type, resource: String, city: City,
                                      filter: String?, spatial: String? = nil,
-                                     select: String? = nil) async throws -> [T] {
+                                     select: String? = nil,
+                                     priority: RequestPriority = .normal,
+                                     timeout: TimeInterval = 15,
+                                     maxRetries: Int = 2) async throws -> [T] {
         var urlString = "\(baseURL)/\(resource)/City/\(city.rawValue)?$format=JSON"
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
         if let filter {
@@ -83,7 +153,7 @@ struct APIClient {
         }
         guard let url = URL(string: urlString) else { throw APIError.badURL }
 
-        // 靜態資料快取命中直接解碼，不打網路（搜尋抓過的站序進路線頁可重用）
+        // 靜態資料快取命中直接解碼，不打網路、不佔節流名額
         let ttl = Self.cacheTTL(resource: resource)
         if ttl != nil, let cached = Self.cachedData(for: urlString) {
             return try JSONDecoder().decode([T].self, from: cached)
@@ -92,35 +162,54 @@ struct APIClient {
         var request = URLRequest(url: url)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("ios/1.0", forHTTPHeaderField: "X-TaipeiTransit-Client")
-        request.timeoutInterval = 20
+        request.timeoutInterval = timeout
 
-        // 429（TDX rate limit）與 5xx 自動重試最多 3 次，指數退避＋抖動；
-        // 有 Retry-After 就照它等（上限 15 秒）。其他 4xx 不重試。
-        let maxRetries = 3
+        // 429（TDX rate limit）與 5xx 自動重試，指數退避＋抖動；
+        // 有 Retry-After 就照它等（上限 5 秒，避免搜尋轉圈太久）。其他 4xx 不重試。
         var attempt = 0
         while true {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 200
-            if (200..<300).contains(statusCode) {
-                if let ttl {
-                    Self.storeCache(data, for: urlString, ttl: ttl)
-                }
-                return try JSONDecoder().decode([T].self, from: data)
-            }
-            let retryable = statusCode == 429 || (500..<600).contains(statusCode)
-            guard retryable, attempt < maxRetries else {
-                throw APIError.http(statusCode)
-            }
-            attempt += 1
-            let backoff = pow(2.0, Double(attempt - 1)) // 1s / 2s / 4s
-            let jitter = Double.random(in: 0...0.5)
-            var delay = backoff + jitter
-            if let http = response as? HTTPURLResponse,
-               let retryAfter = Self.retryAfterSeconds(from: http) {
-                delay = min(max(retryAfter, 0.5), 15)
-            }
-            try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             try Task.checkCancellation()
+            try await RequestGate.shared.acquire(priority: priority)
+            let outcome: Result<(Data, URLResponse), Error>
+            do {
+                outcome = .success(try await URLSession.shared.data(for: request))
+            } catch {
+                outcome = .failure(error)
+            }
+            await RequestGate.shared.release()
+
+            switch outcome {
+            case .failure(let error):
+                if error is CancellationError { throw error }
+                if let urlError = error as? URLError, urlError.code == .cancelled {
+                    throw CancellationError()
+                }
+                if let urlError = error as? URLError, urlError.code == .timedOut {
+                    throw APIError.timeout
+                }
+                throw error
+            case .success(let (data, response)):
+                let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 200
+                if (200..<300).contains(statusCode) {
+                    if let ttl {
+                        Self.storeCache(data, for: urlString, ttl: ttl)
+                    }
+                    return try JSONDecoder().decode([T].self, from: data)
+                }
+                let retryable = statusCode == 429 || (500..<600).contains(statusCode)
+                guard retryable, attempt < maxRetries else {
+                    throw APIError.http(statusCode)
+                }
+                attempt += 1
+                let backoff = pow(2.0, Double(attempt - 1)) // 1s / 2s
+                let jitter = Double.random(in: 0...0.5)
+                var delay = backoff + jitter
+                if let http = response as? HTTPURLResponse,
+                   let retryAfter = Self.retryAfterSeconds(from: http) {
+                    delay = min(max(retryAfter, 0.5), 5)
+                }
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            }
         }
     }
 
@@ -152,39 +241,101 @@ struct APIClient {
     private static let routeSearchSelect =
         "RouteUID,RouteName,DepartureStopNameZh,DestinationStopNameZh,SubRoutes"
 
-    func searchRoutes(keyword: String) async throws -> [RouteSummary] {
+    // MARK: 搜尋結果快取（同一關鍵字 10 分鐘內秒出；只存路線清單，ETA 仍即時抓）
+
+    private struct SearchCacheEntry {
+        var results: [RouteSummary]
+        var expiresAt: Date
+    }
+    private static var searchCache: [String: SearchCacheEntry] = [:]
+
+    private static func cachedSearch(for keyword: String) -> [RouteSummary]? {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        guard let entry = searchCache[keyword] else { return nil }
+        if entry.expiresAt <= Date() {
+            searchCache.removeValue(forKey: keyword)
+            return nil
+        }
+        return entry.results
+    }
+
+    private static func storeSearchCache(_ results: [RouteSummary], for keyword: String) {
+        cacheLock.lock()
+        searchCache[keyword] = SearchCacheEntry(
+            results: results, expiresAt: Date().addingTimeInterval(10 * 60))
+        cacheLock.unlock()
+    }
+
+    /// 路線搜尋：高優先進節流佇列、單請求 8 秒 timeout 重試 1 次、
+    /// 整體 10 秒收斂（逾時丟 APIError.timeout，不無限轉圈）。
+    /// 雙市哪邊先回就先用 onPartial 顯示哪邊，另一邊回來再合併；
+    /// 分類 chips 走同一條路。完整成功才進搜尋快取。
+    func searchRoutes(keyword: String,
+                      onPartial: (@MainActor @Sendable ([RouteSummary]) -> Void)? = nil)
+        async throws -> [RouteSummary] {
         let trimmed = RouteSearch.normalize(keyword)
         guard !trimmed.isEmpty else { return [] }
+        if let cached = Self.cachedSearch(for: trimmed) {
+            await onPartial?(cached)
+            return cached
+        }
+        // 整體 deadline：搜尋本體與 10 秒計時競速，逾時取消本體
+        //（已顯示的部分結果由呼叫端保留，不會被蓋掉）
+        return try await withThrowingTaskGroup(of: [RouteSummary].self) { group in
+            group.addTask {
+                try await self.performSearch(trimmed: trimmed, onPartial: onPartial)
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: 10_000_000_000)
+                throw APIError.timeout
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else { return [] }
+            return first
+        }
+    }
 
-        // 跳蛙特例：內建名單為主，合併 contains 查得到的（853跳蛙/939跳蛙）去重；
+    private func performSearch(trimmed: String,
+                               onPartial: (@MainActor @Sendable ([RouteSummary]) -> Void)?)
+        async throws -> [RouteSummary] {
+        // 跳蛙特例：內建名單先顯示，contains 查得到的（853跳蛙/939跳蛙）再合併；
         // 查詢失敗也不擋，內建名單照樣顯示
         if trimmed == "跳蛙" {
             var results = RouteSearch.jumpFrogSummaries
-            var seen = Set(results.map { $0.id })
-            let found = await routeEntriesBothCities(
-                filter: "contains(RouteName/Zh_tw, '跳蛙')")
-            for summary in found.summaries where seen.insert(summary.id).inserted {
-                results.append(summary)
+            await onPartial?(results)
+            let found = await routeSearchPhase(
+                filter: "contains(RouteName/Zh_tw, '跳蛙')", keyword: trimmed,
+                base: results, onPartial: onPartial)
+            results = found.summaries
+            if !found.hadError {
+                Self.storeSearchCache(results, for: trimmed)
             }
             return results
         }
 
-        let exact = await routeEntriesBothCities(filter: exactFilter(trimmed))
+        let exact = await routeSearchPhase(
+            filter: exactFilter(trimmed), keyword: trimmed,
+            base: [], onPartial: onPartial)
         var results = exact.summaries
         var hadError = exact.hadError
 
         if results.isEmpty {
             let fuzzyFilter =
                 "contains(RouteName/Zh_tw, '\(trimmed.replacingOccurrences(of: "'", with: ""))')"
-            let fuzzy = await routeEntriesBothCities(filter: fuzzyFilter)
-            results = fuzzy.summaries
-            hadError = hadError || fuzzy.hadError
-            results = Array(results.sorted {
+            let fuzzy = await routeSearchPhase(
+                filter: fuzzyFilter, keyword: trimmed,
+                base: [], onPartial: onPartial)
+            results = Array(fuzzy.summaries.sorted {
                 if $0.routeName.count != $1.routeName.count {
                     return $0.routeName.count < $1.routeName.count
                 }
                 return $0.routeName.localizedStandardCompare($1.routeName) == .orderedAscending
             }.prefix(60))
+            hadError = hadError || fuzzy.hadError
+            if !results.isEmpty {
+                await onPartial?(results)
+            }
         }
 
         // 兩市都查不到且有查詢錯誤：是資料來源忙碌，不是真的找不到
@@ -192,32 +343,56 @@ struct APIClient {
             throw APIError.http(502)
         }
 
-        return results.sorted {
-            if $0.routeName == trimmed && $1.routeName != trimmed { return true }
-            if $1.routeName == trimmed && $0.routeName != trimmed { return false }
+        let sorted = Self.sortSearchResults(results, keyword: trimmed)
+        if !hadError {
+            Self.storeSearchCache(sorted, for: trimmed)
+        }
+        return sorted
+    }
+
+    private static func sortSearchResults(_ results: [RouteSummary],
+                                          keyword: String) -> [RouteSummary] {
+        results.sorted {
+            if $0.routeName == keyword && $1.routeName != keyword { return true }
+            if $1.routeName == keyword && $0.routeName != keyword { return false }
             return $0.routeName.localizedStandardCompare($1.routeName) == .orderedAscending
         }
     }
 
-    /// 雙市查 Route；單一縣市失敗不擋另一邊，以 hadError 標記
-    private func routeEntriesBothCities(
-        filter: String
+    /// 雙市查 Route（高優先、8 秒、重試 1 次）：哪邊先回就先合併顯示，
+    /// 單一縣市失敗不擋另一邊，以 hadError 標記。
+    private func routeSearchPhase(
+        filter: String, keyword: String, base: [RouteSummary],
+        onPartial: (@MainActor @Sendable ([RouteSummary]) -> Void)?
     ) async -> (summaries: [RouteSummary], hadError: Bool) {
-        let taipeiTask = Task {
-            try? await fetch([RouteEntry].self, resource: "Route",
-                             city: .taipei, filter: filter,
-                             select: Self.routeSearchSelect)
+        var merged = base
+        var seen = Set(base.map { $0.id })
+        var hadError = false
+        await withTaskGroup(of: (City, [RouteEntry]?).self) { group in
+            for city in City.allCases {
+                group.addTask {
+                    let entries = try? await self.fetch(
+                        [RouteEntry].self, resource: "Route", city: city,
+                        filter: filter, select: Self.routeSearchSelect,
+                        priority: .high, timeout: 8, maxRetries: 1)
+                    return (city, entries)
+                }
+            }
+            for await (city, entries) in group {
+                guard let entries else {
+                    hadError = true
+                    continue
+                }
+                for summary in summarize(entries, city: city)
+                where seen.insert(summary.id).inserted {
+                    merged.append(summary)
+                }
+                if !merged.isEmpty {
+                    await onPartial?(Self.sortSearchResults(merged, keyword: keyword))
+                }
+            }
         }
-        let newTaipeiTask = Task {
-            try? await fetch([RouteEntry].self, resource: "Route",
-                             city: .newTaipei, filter: filter,
-                             select: Self.routeSearchSelect)
-        }
-        let taipeiEntries = await taipeiTask.value
-        let newTaipeiEntries = await newTaipeiTask.value
-        let summaries = summarize(taipeiEntries ?? [], city: .taipei)
-            + summarize(newTaipeiEntries ?? [], city: .newTaipei)
-        return (summaries, taipeiEntries == nil || newTaipeiEntries == nil)
+        return (merged, hadError)
     }
 
     /// Route 結果轉摘要：起訖取 Departure/DestinationStopNameZh，
@@ -241,9 +416,13 @@ struct APIClient {
 
     // MARK: 路線頁資料
 
-    func stopsOfRoute(routeName: String, city: City) async throws -> [StopsOfRoute] {
+    func stopsOfRoute(routeName: String, city: City,
+                      priority: RequestPriority = .normal) async throws -> [StopsOfRoute] {
         try await fetch([StopsOfRoute].self, resource: "DisplayStopOfRoute",
-                        city: city, filter: exactFilter(routeName))
+                        city: city, filter: exactFilter(routeName),
+                        priority: priority,
+                        timeout: priority == .low ? 10 : 15,
+                        maxRetries: priority == .low ? 1 : 2)
     }
 
     func eta(routeName: String, city: City) async throws -> [ETAEntry] {
@@ -263,7 +442,8 @@ struct APIClient {
 
     func alerts(city: City) async throws -> [AlertEntry] {
         // Alert 無路線欄位可篩，查全市公告後依 Scope 比對（與網站一致）
-        try await fetch([AlertEntry].self, resource: "Alert", city: city, filter: nil)
+        try await fetch([AlertEntry].self, resource: "Alert", city: city, filter: nil,
+                        priority: .low, timeout: 10, maxRetries: 1)
     }
 
     func schedules(routeName: String, city: City) async throws -> [ScheduleEntry] {
@@ -273,25 +453,48 @@ struct APIClient {
 
     // MARK: 附近站牌 / 站牌看板
 
-    /// 附近站位：臺北＋新北都查、合併依距離排序。
+    /// 附近站位：臺北＋新北循序查（低優先，不跟搜尋搶名額），
+    /// 一邊成功就先用 onPartial 顯示合併結果，另一邊回來再合併；
+    /// 單一縣市失敗不擋另一邊，兩邊都失敗才丟錯。
     /// Worker 只允許 Station/Stop 帶 $spatialFilter=nearby(lat, lon, 半徑公尺)。
-    /// 單一縣市失敗不擋另一邊；兩邊都失敗才丟錯。
-    func nearbyStations(latitude: Double, longitude: Double,
-                        radius: Int) async throws -> [NearbyStation] {
+    func nearbyStations(latitude: Double, longitude: Double, radius: Int,
+                        onPartial: (@MainActor @Sendable ([NearbyStation]) -> Void)? = nil)
+        async throws -> [NearbyStation] {
         let spatial = String(format: "nearby(%.6f, %.6f, %d)", latitude, longitude, radius)
-        async let taipei = fetch([StationEntry].self, resource: "Station",
-                                 city: .taipei, filter: nil, spatial: spatial)
-        async let newTaipei = fetch([StationEntry].self, resource: "Station",
-                                    city: .newTaipei, filter: nil, spatial: spatial)
-        let taipeiResult = try? await taipei
-        let newTaipeiResult = try? await newTaipei
-        guard taipeiResult != nil || newTaipeiResult != nil else {
-            throw APIError.http(502)
-        }
         let origin = CLLocation(latitude: latitude, longitude: longitude)
+        var collected: [(entries: [StationEntry], city: City)] = []
+        var lastError: Error?
+        for city in City.allCases {
+            do {
+                let entries = try await fetch([StationEntry].self, resource: "Station",
+                                              city: city, filter: nil, spatial: spatial,
+                                              priority: .low, timeout: 10, maxRetries: 1)
+                collected.append((entries, city))
+                let merged = Self.mergeNearbyStations(collected, origin: origin)
+                if !merged.isEmpty {
+                    await onPartial?(merged)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+                continue
+            }
+        }
+        guard !collected.isEmpty else {
+            throw lastError ?? APIError.http(502)
+        }
+        return Self.mergeNearbyStations(collected, origin: origin)
+    }
+
+    /// 附近站牌合併：跨市同一實體站牌（StationID 相同、路線不同，
+    /// 如福德里臺北 651／新北 667）合併成一列、路線與站牌全保留，依距離排序。
+    private static func mergeNearbyStations(
+        _ collected: [(entries: [StationEntry], city: City)],
+        origin: CLLocation
+    ) -> [NearbyStation] {
         var merged: [NearbyStation] = []
-        for (entries, city) in [(taipeiResult ?? [], City.taipei),
-                                (newTaipeiResult ?? [], City.newTaipei)] {
+        for (entries, city) in collected {
             for entry in entries {
                 guard let name = entry.StationName?.text, !name.isEmpty,
                       let coordinate = entry.StationPosition?.coordinate else { continue }
@@ -313,8 +516,6 @@ struct APIClient {
                 ))
             }
         }
-        // 跨市合併：同一實體站牌在臺北＋新北資料源 StationID 相同、路線不同
-        // （如福德里：臺北 651、新北 667），合併成一列、路線與站牌全保留。
         var byStationID: [String: NearbyStation] = [:]
         for station in merged.sorted(by: { $0.distance < $1.distance }) {
             if var existing = byStationID[station.stationID] {
@@ -371,7 +572,8 @@ struct APIClient {
             guard !stopUIDs.isEmpty || !stopIDs.isEmpty else { continue }
 
             guard let entries = try? await stopsOfRoute(routeName: candidate.routeName,
-                                                        city: candidate.city) else {
+                                                        city: candidate.city,
+                                                        priority: .low) else {
                 continue // 失敗靜默跳過，退回地址
             }
             for entry in entries {
@@ -455,6 +657,7 @@ struct APIClient {
     static func clearCache() {
         cacheLock.lock()
         cache.removeAll()
+        searchCache.removeAll()
         cacheLock.unlock()
     }
 

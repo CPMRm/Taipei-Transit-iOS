@@ -619,18 +619,21 @@ struct DashboardView: View {
     }
 
     private func loadAlerts() async {
-        var failed = false
-        async let taipei = APIClient.shared.alerts(city: .taipei)
-        async let newTaipei = APIClient.shared.alerts(city: .newTaipei)
-        let taipeiResult = try? await taipei
-        let newTaipeiResult = try? await newTaipei
-        if taipeiResult == nil && newTaipeiResult == nil {
-            failed = true
-        } else {
-            var seen = Set<String>()
-            busAlerts = ((taipeiResult ?? []) + (newTaipeiResult ?? []))
-                .filter { $0.isActiveNow }
-                .filter { seen.insert($0.id + ($0.Title ?? "")).inserted }
+        // 雙市循序查、一邊成功先顯示（低優先），最後才查捷運通告，
+        // 不跟其他即時請求同時爆打
+        var collected: [AlertEntry] = []
+        var anySuccess = false
+        for city in City.allCases {
+            if let entries = try? await APIClient.shared.alerts(city: city) {
+                anySuccess = true
+                collected += entries
+                var seen = Set<String>()
+                busAlerts = collected
+                    .filter { $0.isActiveNow }
+                    .filter { seen.insert($0.id + ($0.Title ?? "")).inserted }
+                alertsFailed = false
+                alertsLoaded = true
+            }
         }
         if let alerts = try? await TransitAPI.shared.metroAlerts() {
             metroAlerts = alerts
@@ -639,7 +642,7 @@ struct DashboardView: View {
             // 捷運通告失敗不擋公車通告；畫面小字標示（線上 Worker Alert 端點目前 404）
             metroAlertsFailed = true
         }
-        alertsFailed = failed
+        alertsFailed = !anySuccess
         alertsLoaded = true
     }
 }

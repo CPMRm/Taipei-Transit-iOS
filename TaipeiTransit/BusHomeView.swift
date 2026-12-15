@@ -34,6 +34,9 @@ struct BusHomeView: View {
     @State private var alertsFailed = false
     @State private var showAlerts = false
     @State private var popularLoadingRoute: String?
+    /// 背景載入（附近站牌→通告）任務：搜尋時取消讓路，搜尋完再排回來
+    @State private var backgroundTask: Task<Void, Never>?
+    @State private var directionTask: Task<Void, Never>?
     @Environment(\.openURL) private var openURL
 
     private let popularRoutes = ["307", "667", "265", "668", "承德幹線", "羅斯福路幹線"]
@@ -96,6 +99,7 @@ struct BusHomeView: View {
                 alertsSheet
             }
             .refreshable {
+                backgroundTask?.cancel()
                 await loadPinETA()
                 await loadNearby()
                 await loadAlerts()
@@ -104,6 +108,8 @@ struct BusHomeView: View {
                 // 輸入即搜尋：停頓約 400ms 後自動查，空字串清除結果
                 let query = keyword.trimmingCharacters(in: .whitespaces)
                 if query.isEmpty {
+                    searchGeneration += 1 // 讓進行中搜尋的部分結果回呼失效
+                    isSearching = false
                     results = []
                     hasSearched = false
                     errorMessage = nil
@@ -119,12 +125,16 @@ struct BusHomeView: View {
                 await search()
             }
             .task(id: locationKey) {
-                await loadNearby()
+                // 位置到位後才排背景載入（延後啟動，不跟搜尋/通勤搶）
+                if locationManager.location != nil && !nearbyLoaded && !isSearching {
+                    scheduleBackgroundLoads()
+                }
             }
             .task {
+                // 進頁先載通勤卡，附近站牌與通告延後循序載入，不要同時間全打
                 locationManager.requestIfNeeded()
-                await loadAlerts()
                 await loadPinETA()
+                scheduleBackgroundLoads()
             }
             .task(id: refreshInterval) {
                 // 通勤卡片 ETA 依設定間隔更新（即時資料每次打 API）
@@ -587,7 +597,7 @@ struct BusHomeView: View {
                 .font(.footnote)
                 .foregroundStyle(palette.primaryText)
             Spacer()
-            Button("重試") { Task { await search() } }
+            Button("重試") { Task { await search(force: true) } }
                 .font(.footnote.weight(.bold))
                 .foregroundStyle(palette.accent)
                 .frame(minHeight: 44)
@@ -787,7 +797,28 @@ struct BusHomeView: View {
 
     // MARK: 動作
 
+    /// 背景載入排程：延後一下再循序載附近站牌→通告；
+    /// 搜尋開始時取消（讓節流名額給搜尋），搜尋結束後再排回來。
+    private func scheduleBackgroundLoads(delaySeconds: Double = 0.8) {
+        backgroundTask?.cancel()
+        backgroundTask = Task {
+            if delaySeconds > 0 {
+                try? await Task.sleep(
+                    nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            }
+            if Task.isCancelled || isSearching { return }
+            if !nearbyLoaded {
+                await loadNearby()
+            }
+            if Task.isCancelled || isSearching { return }
+            if !alertsLoaded {
+                await loadAlerts()
+            }
+        }
+    }
+
     /// 回傳搜尋結果；失敗回 nil（errorMessage 已設定），被新搜尋取代也回 nil。
+    /// 雙市部分結果先顯示；逾時/失敗時已顯示的部分結果保留不蓋掉。
     @discardableResult
     private func search(force: Bool = false) async -> [RouteSummary]? {
         let query = keyword.trimmingCharacters(in: .whitespaces)
@@ -795,28 +826,49 @@ struct BusHomeView: View {
         if !force, query == lastSearchedKeyword, hasSearched {
             return results
         }
+        // 搜尋優先：取消背景載入與方向推導，騰出節流名額
+        backgroundTask?.cancel()
+        directionTask?.cancel()
         searchGeneration += 1
         let generation = searchGeneration
         isSearching = true
         errorMessage = nil
+        results = []
+        hasSearched = true
+        defer {
+            if generation == searchGeneration {
+                isSearching = false
+                // 背景載入還沒完成就排回來（延後，不跟剛結束的搜尋擠）
+                if !nearbyLoaded || !alertsLoaded {
+                    scheduleBackgroundLoads(delaySeconds: 1.5)
+                }
+            }
+        }
         do {
-            let found = try await APIClient.shared.searchRoutes(keyword: query)
+            let found = try await APIClient.shared.searchRoutes(keyword: query) { partial in
+                // 部分結果先顯示（舊搜尋的回呼不蓋新搜尋）
+                guard generation == searchGeneration else { return }
+                results = partial
+            }
             guard generation == searchGeneration, !Task.isCancelled else { return nil }
             results = found
             hasSearched = true
             lastSearchedKeyword = query
-            isSearching = false
             return found
         } catch is CancellationError {
-            if generation == searchGeneration { isSearching = false }
             return nil
         } catch {
             guard generation == searchGeneration, !Task.isCancelled else { return nil }
-            results = []
-            hasSearched = false
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "搜尋失敗，請稍後再試"
-            isSearching = false
-            return nil
+            if results.isEmpty {
+                hasSearched = false
+                errorMessage = (error as? LocalizedError)?.errorDescription
+                    ?? "搜尋失敗，請稍後再試"
+                return nil
+            }
+            // 已有部分結果：保留顯示，提示另一邊忙碌可重試
+            errorMessage = "部分結果已顯示，資料來源忙碌中，點重試可再查一次"
+            lastSearchedKeyword = query
+            return results
         }
     }
 
@@ -842,52 +894,74 @@ struct BusHomeView: View {
         guard let location = locationManager.location else { return }
         nearbyFailed = false
         do {
+            // 雙市循序查、一邊成功先顯示（onPartial），不整段失敗
             var found = try await APIClient.shared.nearbyStations(
                 latitude: location.coordinate.latitude,
                 longitude: location.coordinate.longitude,
-                radius: nearbyRadius)
+                radius: nearbyRadius) { partial in
+                nearbyStations = Array(partial.prefix(5))
+                nearbyLoaded = true
+            }
             if found.isEmpty {
                 found = try await APIClient.shared.nearbyStations(
                     latitude: location.coordinate.latitude,
                     longitude: location.coordinate.longitude,
-                    radius: nearbyRadius * 2)
+                    radius: nearbyRadius * 2) { partial in
+                    nearbyStations = Array(partial.prefix(5))
+                    nearbyLoaded = true
+                }
             }
             nearbyStations = Array(found.prefix(5))
-            // 清單先顯示，方向標示非同步補上（每座至多查兩條路線站序，有快取）
+            nearbyLoaded = true
+            // 清單先顯示，方向標示非同步補上（低優先，每座至多查兩條路線站序）
             let displayed = nearbyStations
-            Task {
+            directionTask?.cancel()
+            directionTask = Task {
                 for station in displayed where directionLabels[station.id] == nil {
+                    if Task.isCancelled { return }
                     if let label = await APIClient.shared.directionLabel(for: station) {
                         directionLabels[station.id] = label
                     }
                 }
             }
+        } catch is CancellationError {
+            // 被搜尋取消：不標失敗，搜尋結束後會重新排程
+            return
         } catch {
-            nearbyStations = []
-            nearbyFailed = true
+            if nearbyStations.isEmpty {
+                nearbyFailed = true
+            }
+            nearbyLoaded = true
         }
-        nearbyLoaded = true
     }
 
     private func loadAlerts() async {
-        async let taipei = APIClient.shared.alerts(city: .taipei)
-        async let newTaipei = APIClient.shared.alerts(city: .newTaipei)
-        let taipeiResult = try? await taipei
-        let newTaipeiResult = try? await newTaipei
-        if taipeiResult == nil && newTaipeiResult == nil {
+        // 雙市循序查、一邊成功先顯示，不跟搜尋搶名額（API 層低優先）
+        var collected: [AlertEntry] = []
+        var anySuccess = false
+        for city in City.allCases {
+            if Task.isCancelled { return }
+            if let entries = try? await APIClient.shared.alerts(city: city) {
+                anySuccess = true
+                collected += entries
+                var seen = Set<String>()
+                alerts = collected
+                    .filter { $0.isActiveNow }
+                    .filter { seen.insert($0.id + ($0.Title ?? "")).inserted }
+                alertsFailed = false
+                alertsLoaded = true
+            }
+        }
+        if Task.isCancelled { return }
+        if !anySuccess {
             alertsFailed = true
             alerts = []
-        } else {
-            alertsFailed = false
-            var seen = Set<String>()
-            alerts = ((taipeiResult ?? []) + (newTaipeiResult ?? []))
-                .filter { $0.isActiveNow }
-                .filter { seen.insert($0.id + ($0.Title ?? "")).inserted }
         }
         alertsLoaded = true
     }
 
     private func loadPinETA() async {
+        if isSearching { return } // 搜尋進行中先讓路，下個刷新週期再補
         // 同一路線＋縣市的多張通勤卡合併成一次 ETA 請求，減少打 TDX 的次數
         var groups: [String: [CommutePin]] = [:]
         for pin in store.pins {
