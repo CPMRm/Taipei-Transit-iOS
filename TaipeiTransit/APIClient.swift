@@ -31,7 +31,8 @@ actor RequestGate {
         }
         let id = UUID()
         try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+            try await withCheckedThrowingContinuation {
+                (continuation: CheckedContinuation<Void, Error>) in
                 if Task.isCancelled {
                     continuation.resume(throwing: CancellationError())
                 } else {
@@ -241,7 +242,7 @@ struct APIClient {
     private static let routeSearchSelect =
         "RouteUID,RouteName,DepartureStopNameZh,DestinationStopNameZh,SubRoutes"
 
-    // MARK: 搜尋結果快取（同一關鍵字 10 分鐘內秒出；只存路線清單，ETA 仍即時抓）
+    // MARK: 搜尋結果快取（in-memory 10 分鐘 + 磁碟 24 小時；只存路線清單，ETA 仍即時抓）
 
     private struct SearchCacheEntry {
         var results: [RouteSummary]
@@ -249,22 +250,60 @@ struct APIClient {
     }
     private static var searchCache: [String: SearchCacheEntry] = [:]
 
+    /// 磁碟快取格式：重開 App 後搜過的關鍵字直接秒出，不用再打 API。
+    private struct DiskSearchEntry: Codable {
+        var results: [RouteSummary]
+        var savedAt: Date
+    }
+    private static let diskSearchCacheKey = "cache.routeSearch.v1"
+    private static let diskSearchCacheTTL: TimeInterval = 24 * 60 * 60
+    private static let diskSearchCacheLimit = 60
+
     private static func cachedSearch(for keyword: String) -> [RouteSummary]? {
         cacheLock.lock()
-        defer { cacheLock.unlock() }
-        guard let entry = searchCache[keyword] else { return nil }
-        if entry.expiresAt <= Date() {
+        if let entry = searchCache[keyword] {
+            if entry.expiresAt > Date() {
+                cacheLock.unlock()
+                return entry.results
+            }
             searchCache.removeValue(forKey: keyword)
-            return nil
         }
-        return entry.results
+        cacheLock.unlock()
+        // in-memory 沒有就看磁碟（24 小時內），命中順便回填 in-memory
+        guard let disk = diskSearchCache()[keyword],
+              Date().timeIntervalSince(disk.savedAt) < diskSearchCacheTTL,
+              !disk.results.isEmpty else { return nil }
+        cacheLock.lock()
+        searchCache[keyword] = SearchCacheEntry(
+            results: disk.results, expiresAt: Date().addingTimeInterval(10 * 60))
+        cacheLock.unlock()
+        return disk.results
+    }
+
+    private static func diskSearchCache() -> [String: DiskSearchEntry] {
+        guard let data = UserDefaults.standard.data(forKey: diskSearchCacheKey),
+              let decoded = try? JSONDecoder().decode(
+                [String: DiskSearchEntry].self, from: data) else { return [:] }
+        return decoded
     }
 
     private static func storeSearchCache(_ results: [RouteSummary], for keyword: String) {
+        guard !results.isEmpty else { return }
         cacheLock.lock()
         searchCache[keyword] = SearchCacheEntry(
             results: results, expiresAt: Date().addingTimeInterval(10 * 60))
         cacheLock.unlock()
+        var disk = diskSearchCache()
+        disk[keyword] = DiskSearchEntry(results: results, savedAt: Date())
+        // 只留最近 60 個關鍵字，避免 UserDefaults 無限長大
+        if disk.count > diskSearchCacheLimit {
+            let sorted = disk.sorted { $0.value.savedAt > $1.value.savedAt }
+            disk = Dictionary(uniqueKeysWithValues:
+                sorted.prefix(diskSearchCacheLimit).map { ($0.key, $0.value) })
+        }
+        if let data = try? JSONEncoder().encode(disk) {
+            UserDefaults.standard.set(data, forKey: diskSearchCacheKey)
+        }
     }
 
     /// 路線搜尋：高優先進節流佇列、單請求 8 秒 timeout 重試 1 次、
@@ -314,9 +353,10 @@ struct APIClient {
             return results
         }
 
+        // 精準搜尋任一邊先回命中就提前結束、取消另一邊，不等雙市都回來才停轉圈
         let exact = await routeSearchPhase(
             filter: exactFilter(trimmed), keyword: trimmed,
-            base: [], onPartial: onPartial)
+            base: [], onPartial: onPartial, stopOnExactHit: true)
         var results = exact.summaries
         var hadError = exact.hadError
 
@@ -344,7 +384,8 @@ struct APIClient {
         }
 
         let sorted = Self.sortSearchResults(results, keyword: trimmed)
-        if !hadError {
+        // 提前結束的結果可能缺另一市同名路線，不進快取，避免之後永遠少一邊
+        if !hadError && !exact.earlyExit {
             Self.storeSearchCache(sorted, for: trimmed)
         }
         return sorted
@@ -361,13 +402,17 @@ struct APIClient {
 
     /// 雙市查 Route（高優先、8 秒、重試 1 次）：哪邊先回就先合併顯示，
     /// 單一縣市失敗不擋另一邊，以 hadError 標記。
+    /// stopOnExactHit（精準搜尋）：任一邊先回精準命中就取消另一邊、立即結束，
+    /// earlyExit 標記結果可能缺另一市同名路線（呼叫端不進快取）。
     private func routeSearchPhase(
         filter: String, keyword: String, base: [RouteSummary],
-        onPartial: (@MainActor @Sendable ([RouteSummary]) -> Void)?
-    ) async -> (summaries: [RouteSummary], hadError: Bool) {
+        onPartial: (@MainActor @Sendable ([RouteSummary]) -> Void)?,
+        stopOnExactHit: Bool = false
+    ) async -> (summaries: [RouteSummary], hadError: Bool, earlyExit: Bool) {
         var merged = base
         var seen = Set(base.map { $0.id })
         var hadError = false
+        var earlyExit = false
         await withTaskGroup(of: (City, [RouteEntry]?).self) { group in
             for city in City.allCases {
                 group.addTask {
@@ -383,16 +428,23 @@ struct APIClient {
                     hadError = true
                     continue
                 }
-                for summary in summarize(entries, city: city)
-                where seen.insert(summary.id).inserted {
+                let summaries = summarize(entries, city: city)
+                for summary in summaries where seen.insert(summary.id).inserted {
                     merged.append(summary)
                 }
                 if !merged.isEmpty {
                     await onPartial?(Self.sortSearchResults(merged, keyword: keyword))
                 }
+                if stopOnExactHit,
+                   summaries.contains(where: { $0.routeName == keyword }) {
+                    earlyExit = true
+                    hadError = false
+                    group.cancelAll()
+                    break
+                }
             }
         }
-        return (merged, hadError)
+        return (merged, hadError, earlyExit)
     }
 
     /// Route 結果轉摘要：起訖取 Departure/DestinationStopNameZh，
@@ -653,12 +705,28 @@ struct APIClient {
         return results.first
     }
 
-    /// 設定頁「清除快取」：清掉靜態資料 in-memory 快取，下次查詢重新抓。
+    /// 設定頁「清除快取」：清掉靜態資料與搜尋結果快取（in-memory＋磁碟），下次查詢重新抓。
     static func clearCache() {
         cacheLock.lock()
         cache.removeAll()
         searchCache.removeAll()
         cacheLock.unlock()
+        UserDefaults.standard.removeObject(forKey: diskSearchCacheKey)
+    }
+
+    /// 連線預熱：App 啟動後背景對兩個 Worker 打 /health 建立 TLS 連線，
+    /// 第一次搜尋/查詢不用等握手。失敗忽略、不擋 UI、不經節流閘門。
+    static func prewarmConnections() {
+        for urlString in ["https://bus-api-tw.rmcpmstore.workers.dev/health",
+                          "https://metro-bike-api-tw.rmcpmstore.workers.dev/health"] {
+            guard let url = URL(string: urlString) else { continue }
+            var request = URLRequest(url: url)
+            request.timeoutInterval = 5
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            Task.detached(priority: .background) {
+                _ = try? await URLSession.shared.data(for: request)
+            }
+        }
     }
 
     /// 設定頁 API 連線狀態檢查（bus-api-tw /health）

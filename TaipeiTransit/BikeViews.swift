@@ -358,22 +358,22 @@ struct BikeHomeView: View {
     private func mapMarker(_ item: NearbyBikeItem) -> some View {
         ZStack(alignment: .topTrailing) {
             Text(countValue(item).map { "\($0)" } ?? "--")
-                .font(.system(size: 14, weight: .heavy))
+                .font(.system(size: 11, weight: .heavy))
                 .foregroundStyle(.white)
-                .frame(width: 38, height: 38)
+                .frame(width: 23, height: 23)
                 .background(markerColor(item))
                 .clipShape(Circle())
-                .overlay(Circle().stroke(.white, lineWidth: 2))
-                .shadow(color: .black.opacity(0.25), radius: 3, x: 0, y: 1)
+                .overlay(Circle().stroke(.white, lineWidth: 1.5))
+                .shadow(color: .black.opacity(0.25), radius: 2, x: 0, y: 1)
             if (item.availability?.electricBikes ?? 0) > 0 {
                 Image(systemName: "bolt.fill")
-                    .font(.system(size: 8, weight: .heavy))
+                    .font(.system(size: 6, weight: .heavy))
                     .foregroundStyle(.white)
-                    .frame(width: 16, height: 16)
+                    .frame(width: 11, height: 11)
                     .background(Color(hex: 0xD97706))
                     .clipShape(Circle())
-                    .overlay(Circle().stroke(.white, lineWidth: 1.5))
-                    .offset(x: 5, y: -5)
+                    .overlay(Circle().stroke(.white, lineWidth: 1))
+                    .offset(x: 4, y: -4)
             }
         }
     }
@@ -602,7 +602,8 @@ struct BikeHomeView: View {
 
     // MARK: 載入
 
-    /// 附近站點 + 車數：spatial 小查詢（最多 60 站給地圖標記），部分成功不整段失敗
+    /// 附近站點 + 車數：spatial 小查詢（地圖最多 30 站、最近優先），
+    /// 站點先顯示、車數每批 8 站逐批補上數字，部分成功不整段失敗
     private func loadNearby() async {
         guard let location = locationManager.location, !nearbyInFlight else { return }
         nearbyInFlight = true
@@ -612,13 +613,25 @@ struct BikeHomeView: View {
         var load = await TransitAPI.shared.nearbyBikes(
             latitude: location.coordinate.latitude,
             longitude: location.coordinate.longitude,
-            radiusMeters: queryRadius, limit: 60)
+            radiusMeters: queryRadius, limit: 30) { partial in
+            if !partial.items.isEmpty {
+                nearbyItems = partial.items
+                nearbyStationFailed = false
+                isNearbyLoading = false
+            }
+        }
         // 半徑內沒站就擴大到 2 公里再找一次
         if !load.stationFetchFailed && load.items.isEmpty && queryRadius < 2000 {
             load = await TransitAPI.shared.nearbyBikes(
                 latitude: location.coordinate.latitude,
                 longitude: location.coordinate.longitude,
-                radiusMeters: 2000, limit: 60)
+                radiusMeters: 2000, limit: 30) { partial in
+                if !partial.items.isEmpty {
+                    nearbyItems = partial.items
+                    nearbyStationFailed = false
+                    isNearbyLoading = false
+                }
+            }
         }
         if load.stationFetchFailed {
             if nearbyItems.isEmpty { nearbyStationFailed = true }
@@ -670,7 +683,11 @@ struct BikeHomeView: View {
                 .map { $0.stationUID }
             guard !uids.isEmpty else { continue }
             if let result = try? await TransitAPI.shared.bikeAvailability(
-                city: city, uids: uids) {
+                city: city, uids: uids, onPartial: { partial in
+                    for (uid, value) in partial {
+                        availability["\(city.rawValue)|\(uid)"] = value
+                    }
+                }) {
                 for (uid, value) in result {
                     availability["\(city.rawValue)|\(uid)"] = value
                 }

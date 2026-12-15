@@ -10,6 +10,8 @@ struct TaipeiTransitApp: App {
 
     init() {
         SettingsKeys.registerDefaults()
+        // 背景預熱兩個 API 連線，第一次搜尋不用等 TLS 握手
+        APIClient.prewarmConnections()
     }
 
     private var mode: AppearanceMode {

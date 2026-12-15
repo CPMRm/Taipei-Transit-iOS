@@ -285,9 +285,7 @@ struct ShapeEntry: Decodable {
         let scanner = Scanner(string: geometry)
         scanner.charactersToBeSkipped = CharacterSet(charactersIn: "LINESTRINGMULTI(), ")
         while !scanner.isAtEnd {
-            var lon: Double = 0
-            var lat: Double = 0
-            if scanner.scanDouble(&lon), scanner.scanDouble(&lat) {
+            if let lon = scanner.scanDouble(), let lat = scanner.scanDouble() {
                 result.append(CLLocationCoordinate2D(latitude: lat, longitude: lon))
             } else {
                 break

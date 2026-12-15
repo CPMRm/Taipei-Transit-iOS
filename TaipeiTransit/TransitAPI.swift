@@ -419,7 +419,8 @@ struct TransitAPI {
     /// 與公車共用 RequestGate 節流（同時最多 2 個）；每次嘗試才佔名額，
     /// 退避等待時釋放。快取命中不佔名額。
     private func fetchData(path: String, filter: String? = nil,
-                           spatial: String? = nil, ttl: TimeInterval?,
+                           spatial: String? = nil, select: String? = nil,
+                           ttl: TimeInterval?,
                            maxRetries: Int = 2,
                            priority: RequestPriority = .normal,
                            timeout: TimeInterval = 15) async throws -> Data {
@@ -430,6 +431,11 @@ struct TransitAPI {
         }
         if let spatial {
             urlString += "&$spatialFilter=\(spatial.addingPercentEncoding(withAllowedCharacters: allowed) ?? spatial)"
+        }
+        // $select 只用在已 curl 實測 Worker 支援的 YouBike 端點（Station/Availability），
+        // 減少 payload；其他端點不要加，避免被白名單擋 400。
+        if let select {
+            urlString += "&$select=\(select.addingPercentEncoding(withAllowedCharacters: allowed) ?? select)"
         }
         guard let url = URL(string: urlString) else { throw APIError.badURL }
 
@@ -490,15 +496,24 @@ struct TransitAPI {
 
     private func fetch<T: Decodable>(_ type: [T].Type, path: String,
                                      filter: String? = nil, spatial: String? = nil,
+                                     select: String? = nil,
                                      ttl: TimeInterval?,
                                      maxRetries: Int = 2,
                                      priority: RequestPriority = .normal,
                                      timeout: TimeInterval = 15) async throws -> [T] {
         let data = try await fetchData(path: path, filter: filter, spatial: spatial,
+                                       select: select,
                                        ttl: ttl, maxRetries: maxRetries,
                                        priority: priority, timeout: timeout)
         return try JSONDecoder().decode([T].self, from: data)
     }
+
+    /// YouBike 查詢只抓用到的欄位（已實測 $select 可用，減少 payload）
+    private static let bikeStationSelect =
+        "StationUID,StationID,StationName,StationPosition,StationAddress,BikesCapacity"
+    private static let bikeAvailabilitySelect =
+        "StationUID,ServiceStatus,AvailableRentBikes,AvailableReturnBikes,"
+        + "AvailableRentBikesDetail,SrcUpdateTime"
 
     func healthCheck() async -> Bool {
         guard let url = URL(string: "https://metro-bike-api-tw.rmcpmstore.workers.dev/health") else {
@@ -901,6 +916,7 @@ struct TransitAPI {
         do {
             let entries = try await fetch([BikeStationEntry].self,
                                           path: "/bike/Station/City/\(city.rawValue)",
+                                          select: Self.bikeStationSelect,
                                           ttl: 6 * 60 * 60)
             let stations = entries.compactMap { entry -> BikeStation? in
                 guard let uid = entry.StationUID,
@@ -960,10 +976,15 @@ struct TransitAPI {
     private static var availabilityCache: [String: AvailabilityCacheEntry] = [:]
     private static let availabilityCacheTTL: TimeInterval = 45
 
-    /// 即時車數：45 秒內同站不重複打 API；一批最多 24 站（Worker 白名單上限），
-    /// 超過自動分批循序查。重試最多 3 次（退避約 1/2/4 秒+抖動）。
+    /// 即時車數：45 秒內同站不重複打 API。
+    /// 批次每批最多 8 站循序查（線上 Worker 的 or-filter 上限實測低於 24，
+    /// 24 站回 400、10 站以內正常；取 8 站留安全邊際），經 RequestGate 節流。
+    /// 查到一批就用 onPartial 回報累計結果（最近站先傳入就先顯示）；
+    /// 單批失敗不影響其他批。重試最多 3 次（退避約 1/2/4 秒+抖動）。
     /// 重抓失敗時若有上一份快取就退回上一份（畫面有資料時間可辨識），完全沒資料才丟錯。
-    func bikeAvailability(city: City, uids: [String]) async throws -> [String: BikeAvailability] {
+    func bikeAvailability(city: City, uids: [String],
+                          onPartial: (@MainActor @Sendable ([String: BikeAvailability]) -> Void)? = nil)
+        async throws -> [String: BikeAvailability] {
         var seen = Set<String>()
         let unique = uids.filter { !$0.isEmpty && seen.insert($0).inserted }
         guard !unique.isEmpty else { return [:] }
@@ -985,18 +1006,24 @@ struct TransitAPI {
             }
         }
         Self.cacheLock.unlock()
+        if !result.isEmpty {
+            await onPartial?(result)
+        }
         if toFetch.isEmpty { return result }
 
-        do {
-            var index = 0
-            while index < toFetch.count {
-                let chunk = Array(toFetch[index..<min(index + 24, toFetch.count)])
-                index += chunk.count
-                let filter = chunk.map { "StationUID eq '\($0)'" }
-                    .joined(separator: " or ")
-                let entries = try await fetch([BikeAvailabilityEntry].self,
-                                              path: "/bike/Availability/City/\(city.rawValue)",
-                                              filter: filter, ttl: nil, maxRetries: 3)
+        var lastError: Error?
+        var index = 0
+        while index < toFetch.count {
+            let chunk = Array(toFetch[index..<min(index + 8, toFetch.count)])
+            index += chunk.count
+            let filter = chunk.map { "StationUID eq '\($0)'" }
+                .joined(separator: " or ")
+            do {
+                let entries = try await fetch(
+                    [BikeAvailabilityEntry].self,
+                    path: "/bike/Availability/City/\(city.rawValue)",
+                    filter: filter, select: Self.bikeAvailabilitySelect,
+                    ttl: nil, maxRetries: 3)
                 let now = Date()
                 Self.cacheLock.lock()
                 for entry in entries {
@@ -1013,25 +1040,35 @@ struct TransitAPI {
                         AvailabilityCacheEntry(value: value, fetchedAt: now)
                 }
                 Self.cacheLock.unlock()
+                // 查到一批先顯示一批，不等全部批次完成
+                await onPartial?(result)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // 單批失敗不影響其他批，繼續查下一批
+                lastError = error
+                continue
             }
-            return result
-        } catch {
-            // 部分成功：新鮮快取 + 上一份舊快取先撐著；一站都沒有才丟錯給畫面
-            for (uid, value) in stale where result[uid] == nil {
-                result[uid] = value
-            }
-            if result.isEmpty { throw error }
-            return result
         }
+        // 部分成功：新鮮快取 + 上一份舊快取先撐著；一站都沒有才丟錯給畫面
+        for (uid, value) in stale where result[uid] == nil {
+            result[uid] = value
+        }
+        if result.isEmpty, let lastError { throw lastError }
+        return result
     }
 
     // MARK: 附近 YouBike（spatial 小查詢，不下載全量清單）
 
     /// 附近站點 + 車數。站點用 Station spatialFilter nearby（雙市都查、payload 小），
-    /// 半徑至少 1000 公尺；車數用 UID 批次查。任一環節失敗都盡量部分成功：
-    /// 單市失敗不擋另一市、車數失敗照樣回站點（availability 為 nil）。
+    /// 半徑至少 1000 公尺；車數依距離由近到遠每 8 站一批循序查。
+    /// onPartial 逐步回報：站點先到先顯示、車數查到一批更新一批。
+    /// 任一環節失敗都盡量部分成功：單市失敗不擋另一市、
+    /// 車數失敗照樣回站點（availability 為 nil）。
     func nearbyBikes(latitude: Double, longitude: Double,
-                     radiusMeters: Int, limit: Int) async -> NearbyBikeLoad {
+                     radiusMeters: Int, limit: Int,
+                     onPartial: (@MainActor @Sendable (NearbyBikeLoad) -> Void)? = nil)
+        async -> NearbyBikeLoad {
         let radius = max(radiusMeters, 1000)
         let spatial = String(format: "nearby(%.5f,%.5f,%d)", latitude, longitude, radius)
         let origin = CLLocation(latitude: latitude, longitude: longitude)
@@ -1044,7 +1081,8 @@ struct TransitAPI {
                 let entries = try await fetch(
                     [BikeStationEntry].self,
                     path: "/bike/Station/City/\(city.rawValue)",
-                    spatial: spatial, ttl: 10 * 60)
+                    spatial: spatial, select: Self.bikeStationSelect,
+                    ttl: 10 * 60)
                 successCities += 1
                 for entry in entries {
                     guard let uid = entry.StationUID,
@@ -1086,24 +1124,44 @@ struct TransitAPI {
             .filter { seen.insert($0.station.id).inserted }
             .prefix(limit)
 
-        var availabilityByID: [String: BikeAvailability] = [:]
-        for city in City.allCases {
-            let uids = nearest.filter { $0.station.cityRaw == city.rawValue }
-                .map { $0.station.stationUID }
-            guard !uids.isEmpty else { continue }
-            do {
-                let result = try await bikeAvailability(city: city, uids: uids)
-                for (uid, value) in result {
-                    availabilityByID["\(city.rawValue)|\(uid)"] = value
-                }
-            } catch {
-                load.availabilityFailed = true
-            }
-        }
+        // 站點先顯示（車數 --），車數再逐批補上
         load.items = nearest.map { item in
             NearbyBikeItem(station: item.station, distance: item.distance,
-                           availability: availabilityByID[item.station.id])
+                           availability: nil)
         }
+        if !load.items.isEmpty {
+            await onPartial?(load)
+        }
+
+        // 依距離由近到遠每 8 站一批（跨市分開打），最近站車數最先出現；
+        // 單批失敗不影響其他批
+        var availabilityByID: [String: BikeAvailability] = [:]
+        var anyBatchFailed = false
+        let ordered = Array(nearest)
+        var index = 0
+        while index < ordered.count {
+            let chunk = Array(ordered[index..<min(index + 8, ordered.count)])
+            index += chunk.count
+            for city in City.allCases {
+                let uids = chunk.filter { $0.station.cityRaw == city.rawValue }
+                    .map { $0.station.stationUID }
+                guard !uids.isEmpty else { continue }
+                do {
+                    let result = try await bikeAvailability(city: city, uids: uids)
+                    for (uid, value) in result {
+                        availabilityByID["\(city.rawValue)|\(uid)"] = value
+                    }
+                } catch {
+                    anyBatchFailed = true
+                }
+            }
+            load.items = ordered.map { item in
+                NearbyBikeItem(station: item.station, distance: item.distance,
+                               availability: availabilityByID[item.station.id])
+            }
+            await onPartial?(load)
+        }
+        load.availabilityFailed = anyBatchFailed
         return load
     }
 
