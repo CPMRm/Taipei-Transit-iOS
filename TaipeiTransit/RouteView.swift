@@ -200,6 +200,9 @@ final class RouteViewModel: ObservableObject {
 struct RouteView: View {
     let summary: RouteSummary
     var initialDirection: Int? = nil
+    var focusStopUID: String? = nil
+    var focusStopID: String? = nil
+    var focusStopName: String? = nil
 
     @Environment(\.palette) private var palette
     @EnvironmentObject private var store: UserStore
@@ -223,9 +226,14 @@ struct RouteView: View {
         ETADisplayMode(rawValue: etaDisplayRaw) ?? .minutes
     }
 
-    init(summary: RouteSummary, initialDirection: Int? = nil) {
+    init(summary: RouteSummary, initialDirection: Int? = nil,
+         focusStopUID: String? = nil, focusStopID: String? = nil,
+         focusStopName: String? = nil) {
         self.summary = summary
         self.initialDirection = initialDirection
+        self.focusStopUID = focusStopUID
+        self.focusStopID = focusStopID
+        self.focusStopName = focusStopName
         _viewModel = StateObject(wrappedValue: RouteViewModel(summary: summary))
     }
 
@@ -279,6 +287,18 @@ struct RouteView: View {
                 locationManager.requestIfNeeded()
                 await viewModel.load(initialDirection: initialDirection)
                 store.recordRecent(filledSummary)
+                // 從動態島點入：直接選取該站並捲動到站牌列
+                if let stop = viewModel.stops.first(where: {
+                    ($0.StopUID != nil && $0.StopUID == focusStopUID)
+                        || ($0.StopID != nil && $0.StopID == focusStopID)
+                        || (focusStopName != nil && $0.name == focusStopName)
+                }) {
+                    selectStop(stop, proxy: proxy, focusMap: false)
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        proxy.scrollTo("stop-\(stop.id)", anchor: .center)
+                    }
+                }
             }
             .task(id: refreshInterval) {
                 // 依設定間隔自動更新即時資料（每次打 API）。

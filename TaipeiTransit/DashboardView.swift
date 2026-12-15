@@ -85,7 +85,10 @@ struct DashboardView: View {
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: RouteDestination.self) { destination in
                 RouteView(summary: destination.summary,
-                          initialDirection: destination.initialDirection)
+                          initialDirection: destination.initialDirection,
+                          focusStopUID: destination.focusStopUID,
+                          focusStopID: destination.focusStopID,
+                          focusStopName: destination.focusStopName)
             }
             .navigationDestination(for: MetroStationGroup.self) { group in
                 MetroStationView(group: group)

@@ -81,7 +81,12 @@ final class LiveActivityManager {
         let attributes = TransitActivityAttributes(
             kind: "bus", title: routeName,
             subtitle: "往\(destination) · \(stopName)",
-            colorHex: accent.hexString)
+            colorHex: accent.hexString,
+            deepLinkURL: Self.deepLink(host: "bus", items: [
+                ("route", routeName), ("city", city.rawValue),
+                ("direction", String(direction)), ("destination", destination),
+                ("stopUID", stopUID), ("stopID", stopID), ("stopName", stopName)
+            ]))
         let state = TransitActivityAttributes.ContentState(
             arrivalDate: arrival, statusText: "往\(destination)", updatedAt: Date())
         pending = PendingInfo(kind: "bus", routeName: routeName, cityRaw: city.rawValue,
@@ -116,7 +121,11 @@ final class LiveActivityManager {
         let attributes = TransitActivityAttributes(
             kind: "metro", title: stationName,
             subtitle: "往\(match.destinationName)",
-            colorHex: lineColorHex ?? "#6B7280")
+            colorHex: lineColorHex ?? "#6B7280",
+            deepLinkURL: Self.deepLink(host: "metro", items: [
+                ("system", system.rawValue), ("stationID", stationID),
+                ("stationName", stationName), ("destination", match.destinationName)
+            ]))
         let state = TransitActivityAttributes.ContentState(
             arrivalDate: arrival,
             statusText: match.isArriving ? "列車進站中" : "往\(match.destinationName)",
@@ -126,6 +135,18 @@ final class LiveActivityManager {
                               systemRaw: system.rawValue, stationID: stationID,
                               destinationName: match.destinationName)
         return await start(attributes: attributes, state: state)
+    }
+
+    private static func deepLink(host: String,
+                                 items: [(String, String?)]) -> String? {
+        var components = URLComponents()
+        components.scheme = "taipeitransit"
+        components.host = host
+        components.queryItems = items.compactMap { name, value in
+            guard let value, !value.isEmpty else { return nil }
+            return URLQueryItem(name: name, value: value)
+        }
+        return components.url?.absoluteString
     }
 
     private func start(attributes: TransitActivityAttributes,

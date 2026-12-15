@@ -43,6 +43,8 @@ private struct RootView: View {
     let accentTheme: AccentTheme
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedTab: AppTab
+    @State private var deepLinkBus: RouteDestination?
+    @State private var deepLinkMetro: MetroStationGroup?
 
     init(mode: AppearanceMode, accentTheme: AccentTheme) {
         self.mode = mode
@@ -57,10 +59,10 @@ private struct RootView: View {
             DashboardView(selectedTab: $selectedTab)
                 .tabItem { Label(AppTab.home.title, systemImage: AppTab.home.symbol) }
                 .tag(AppTab.home)
-            BusHomeView()
+            BusHomeView(deepLinkDestination: $deepLinkBus)
                 .tabItem { Label(AppTab.bus.title, systemImage: AppTab.bus.symbol) }
                 .tag(AppTab.bus)
-            MetroHomeView()
+            MetroHomeView(deepLinkGroup: $deepLinkMetro)
                 .tabItem { Label(AppTab.metro.title, systemImage: AppTab.metro.symbol) }
                 .tag(AppTab.metro)
             BikeHomeView()
@@ -74,5 +76,46 @@ private struct RootView: View {
                            accentTheme: accentTheme).accent)
         .environment(\.palette, Palette.make(mode: mode, colorScheme: colorScheme,
                                              accentTheme: accentTheme))
+        .onOpenURL { url in
+            handleDeepLink(url)
+        }
+    }
+
+    /// 動態島／鎖定畫面點入：taipeitransit://bus?... 或 taipeitransit://metro?...
+    private func handleDeepLink(_ url: URL) {
+        guard url.scheme == "taipeitransit",
+              let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        else { return }
+        let query = Dictionary(uniqueKeysWithValues:
+            (components.queryItems ?? []).compactMap { item in
+                item.value.map { (item.name, $0) }
+            })
+        switch components.host {
+        case "bus":
+            guard let route = query["route"], !route.isEmpty else { return }
+            selectedTab = .bus
+            deepLinkBus = RouteDestination(
+                summary: RouteSummary(
+                    routeName: route,
+                    cityRaw: query["city"] ?? City.taipei.rawValue,
+                    departure: "",
+                    destination: query["destination"] ?? ""),
+                initialDirection: query["direction"].flatMap(Int.init),
+                focusStopUID: query["stopUID"],
+                focusStopID: query["stopID"],
+                focusStopName: query["stopName"])
+        case "metro":
+            guard let stationID = query["stationID"],
+                  let stationName = query["stationName"] else { return }
+            selectedTab = .metro
+            deepLinkMetro = MetroStationGroup(
+                name: stationName,
+                stations: [MetroStation(
+                    systemRaw: query["system"] ?? MetroSystem.trtc.rawValue,
+                    stationID: stationID, name: stationName,
+                    address: nil, latitude: nil, longitude: nil)])
+        default:
+            break
+        }
     }
 }

@@ -4,6 +4,7 @@ import CoreLocation
 /// 公車分頁：沿用公車 App 首頁（Route 輕量搜尋、跳蛙名單、分類 chips、
 /// 通勤卡、附近站牌、站牌看板），搜尋穩定不退回舊作法。
 struct BusHomeView: View {
+    @Binding var deepLinkDestination: RouteDestination?
     @Environment(\.palette) private var palette
     @EnvironmentObject private var store: UserStore
     @EnvironmentObject private var locationManager: LocationManager
@@ -75,7 +76,10 @@ struct BusHomeView: View {
             .toolbar(.hidden, for: .navigationBar)
             .navigationDestination(for: RouteDestination.self) { destination in
                 RouteView(summary: destination.summary,
-                          initialDirection: destination.initialDirection)
+                          initialDirection: destination.initialDirection,
+                          focusStopUID: destination.focusStopUID,
+                          focusStopID: destination.focusStopID,
+                          focusStopName: destination.focusStopName)
             }
             .alert("動態島", isPresented: Binding(
                 get: { liveActivityMessage != nil },
@@ -129,6 +133,14 @@ struct BusHomeView: View {
                 if locationManager.location != nil && !nearbyLoaded && !isSearching {
                     scheduleBackgroundLoads()
                 }
+            }
+            .task(id: deepLinkDestination) {
+                // 從動態島點入：切到公車分頁後直接開啟該路線／方向／站牌
+                guard let destination = deepLinkDestination else { return }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                navigationPath = NavigationPath()
+                navigationPath.append(destination)
+                deepLinkDestination = nil
             }
             .task {
                 // 進頁先載通勤卡，附近站牌與通告延後循序載入，不要同時間全打

@@ -12,6 +12,7 @@ struct MetroLineDestination: Hashable {
 // MARK: - 捷運分頁
 
 struct MetroHomeView: View {
+    @Binding var deepLinkGroup: MetroStationGroup?
     @Environment(\.palette) private var palette
     @EnvironmentObject private var store: UserStore
 
@@ -22,13 +23,14 @@ struct MetroHomeView: View {
     @State private var isStaleList = false
     @State private var isLoading = true
     @State private var errorMessage: String?
+    @State private var navigationPath = NavigationPath()
 
     private var searchResults: [MetroStationGroup] {
         TransitAPI.searchMetro(stations, keyword: displayedKeyword)
     }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $navigationPath) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
                     header
@@ -67,6 +69,13 @@ struct MetroHomeView: View {
                 BikeStationView(station: station)
             }
             .refreshable { await load(force: true) }
+            .task(id: deepLinkGroup) {
+                guard let group = deepLinkGroup else { return }
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                navigationPath = NavigationPath()
+                navigationPath.append(group)
+                deepLinkGroup = nil
+            }
             .task { await load() }
             .task(id: keyword) {
                 // 本機搜尋也要 debounce，避免打字中途閃爍；舊查詢自動取消不蓋新結果

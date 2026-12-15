@@ -27,6 +27,10 @@ struct RouteSummary: Identifiable, Hashable, Codable {
 struct RouteDestination: Hashable {
     var summary: RouteSummary
     var initialDirection: Int? = nil
+    /// 從動態島點入時要選取並捲動到的站牌
+    var focusStopUID: String? = nil
+    var focusStopID: String? = nil
+    var focusStopName: String? = nil
 }
 
 /// 通勤卡片釘選（路線 + 方向 + 站牌）
