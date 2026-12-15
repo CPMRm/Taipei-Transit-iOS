@@ -9,6 +9,7 @@ struct TransitLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: TransitActivityAttributes.self) { context in
             lockScreenView(context: context)
+                .widgetURL(deepLink(context: context))
                 .activityBackgroundTint(Color.black.opacity(0.85))
                 .activitySystemActionForegroundColor(Color.white)
         } dynamicIsland: { context in
@@ -51,7 +52,13 @@ struct TransitLiveActivityWidget: Widget {
                     .font(.caption.weight(.bold))
             }
             .keylineTint(Color(hexString: context.attributes.colorHex))
+            .widgetURL(deepLink(context: context))
         }
+    }
+
+    private func deepLink(
+        context: ActivityViewContext<TransitActivityAttributes>) -> URL? {
+        context.attributes.deepLinkURL.flatMap(URL.init(string:))
     }
 
     private func lockScreenView(
