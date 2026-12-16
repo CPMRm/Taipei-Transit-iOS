@@ -4,7 +4,7 @@ import Foundation
 /// 不依賴主 App 背景執行、不需要 App Group 共享資料（簽名風險最低）。
 /// 抓不到回 nil，畫面顯示清楚的佔位狀態，不放假資料。
 enum WidgetAPI {
-    private static let busBase = "https://bus-api-tw.rmcpmstore.workers.dev/api/bus"
+    private static let busBase = "https://transit-bus-api-tw.rmcpmstore.workers.dev/api/bus"
     private static let metroBase = "https://metro-bike-api-tw.rmcpmstore.workers.dev/api"
 
     struct BusInfo {
