@@ -8,6 +8,8 @@ final class RouteViewModel: ObservableObject {
     @Published var stopsByDirection: [Int: [BusStop]] = [:]
     @Published var direction: Int = 0
     @Published var etaEntries: [ETAEntry] = []
+    /// ETA 抓回來的時間，顯示分鐘數時本地遞減推估（不打 API）
+    @Published var etaFetchedAt: Date?
     @Published var vehicles: [VehiclePosition] = []
     @Published var shapeByDirection: [Int: [CLLocationCoordinate2D]] = [:]
     @Published var alerts: [AlertEntry] = []
@@ -140,27 +142,40 @@ final class RouteViewModel: ObservableObject {
         }
     }
 
-    func refreshLive(autoSwitchDirection: Bool) async {
-        async let etaTask = APIClient.shared.eta(routeName: summary.routeName, city: summary.city)
-        async let vehicleTask = APIClient.shared.vehicles(routeName: summary.routeName, city: summary.city)
-        // ETA 與車輛各自獨立：一個失敗（例如 429）保留另一個成功的資料，
-        // 不要整體失敗讓畫面空白
-        let etaResult = try? await etaTask
-        let vehicleResult = try? await vehicleTask
+    private func applyETA(_ etaResult: [ETAEntry]) {
         // 防閃爍：TDX GPS 偶爾單筆掉線，成功回空陣列不代表真的沒車。
         // ETA 回空但舊資料非空時保留一週期，連續兩次空才真的清空，
         // 避免站牌時間閃一下消失。
-        if let etaResult {
-            if !etaResult.isEmpty {
-                etaEntries = etaResult
-                emptyETAStreak = 0
-            } else if !etaEntries.isEmpty && emptyETAStreak < 1 {
-                emptyETAStreak += 1
-            } else {
-                etaEntries = []
-                emptyETAStreak = 0
-            }
+        if !etaResult.isEmpty {
+            etaEntries = etaResult
+            etaFetchedAt = Date()
+            emptyETAStreak = 0
+        } else if !etaEntries.isEmpty && emptyETAStreak < 1 {
+            emptyETAStreak += 1
+        } else {
+            etaEntries = []
+            emptyETAStreak = 0
         }
+    }
+
+    /// 回傳 ETA 是否成功（自動刷新退避判斷用）。
+    /// ETA 先、車輛後循序查：ETA 是主資料先顯示，不要與車輛平行打爆限流；
+    /// 一個失敗（例如 429）保留另一個成功的資料，不要整體失敗讓畫面空白。
+    @discardableResult
+    func refreshLive(autoSwitchDirection: Bool,
+                     includeVehicles: Bool = true) async -> Bool {
+        let etaResult = try? await APIClient.shared.eta(
+            routeName: summary.routeName, city: summary.city)
+        // ETA 先套用顯示，再查車輛（下方統一處理 vehicleResult）
+        if let etaResult {
+            applyETA(etaResult)
+        }
+        // 車輛位置每 2 個刷新週期才抓（約 60 秒）：TDX 免費每分鐘只允許
+        // 5 次/金鑰，ETA+車輛每週期都打會自己打爆；略過時保留舊位置顯示。
+        let vehicleResult: [VehiclePosition]? = includeVehicles
+            ? try? await APIClient.shared.vehicles(
+                routeName: summary.routeName, city: summary.city)
+            : nil
         // 車輛回空但舊位置非空、且 ETA 顯示舊車輛所在方向仍有車在跑時，
         // 保留上一份位置（標記半透明＋「位置更新中」提示）；
         // 連續兩次回空（約 30 秒）才真的清空。
@@ -194,6 +209,7 @@ final class RouteViewModel: ObservableObject {
             // （快取只存成功回應，重試會真的重打）
             errorMessage = "資料來源忙碌中，已自動重試仍無回應，請稍候再按重新載入"
         }
+        return etaResult != nil
     }
 }
 
@@ -217,10 +233,11 @@ struct RouteView: View {
     @State private var mapVisible = false
     /// 地圖放大時目前方向在可視範圍外的車輛數（整合進「顯示全路線」鈕提示）
     @State private var offscreenVehicleCount = 0
-    @AppStorage(SettingsKeys.refreshIntervalSeconds) private var refreshInterval = 15
+    @AppStorage(SettingsKeys.refreshIntervalSeconds) private var refreshInterval = 30
     @AppStorage(SettingsKeys.etaDisplayMode) private var etaDisplayRaw = ETADisplayMode.minutes.rawValue
     @AppStorage(SettingsKeys.liveActivityEnabled) private var liveActivityEnabled = true
     @State private var liveActivityMessage: String?
+    @State private var isVisible = false
 
     private var etaMode: ETADisplayMode {
         ETADisplayMode(rawValue: etaDisplayRaw) ?? .minutes
@@ -300,11 +317,29 @@ struct RouteView: View {
                     }
                 }
             }
-            .task(id: refreshInterval) {
-                // 依設定間隔自動更新即時資料（每次打 API）。
+            .onAppear { isVisible = true }
+            .onDisappear { isVisible = false }
+            .task(id: "\(isVisible)-\(refreshInterval)") {
+                // 只在路線頁可見時自動更新（切走分頁停掉，不在背景打 API）；
+                // 失敗退避 60→120 秒，不要持續撞限流，成功恢復設定間隔。
                 // 只更新資料、不動地圖 camera，使用者放大的地圖不會被拉回去。
-                await refreshLoop(intervalSeconds: refreshInterval) {
+                guard isVisible, refreshInterval > 0 else { return }
+                let interval = max(30, refreshInterval)
+                if !viewModel.stops.isEmpty {
                     await viewModel.refreshLive(autoSwitchDirection: false)
+                }
+                var delay = interval
+                var cycle = 0
+                while !Task.isCancelled {
+                    try? await Task.sleep(
+                        nanoseconds: UInt64(delay) * 1_000_000_000)
+                    if Task.isCancelled { break }
+                    cycle += 1
+                    // 車輛位置隔一個週期才抓（約 60 秒），ETA 每週期
+                    let ok = await viewModel.refreshLive(
+                        autoSwitchDirection: false,
+                        includeVehicles: cycle % 2 == 0)
+                    delay = ok ? interval : (delay < 60 ? 60 : 120)
                 }
             }
             .alert("動態島", isPresented: Binding(
@@ -547,6 +582,13 @@ struct RouteView: View {
     // MARK: 站牌時間軸
 
     private func stopsCard(proxy: ScrollViewProxy) -> some View {
+        // 每 30 秒本地重繪一次，ETA 分鐘數依抓取時間遞減，不打 API
+        TimelineView(.periodic(from: .now, by: 30)) { context in
+            stopsContent(proxy: proxy, now: context.date)
+        }
+    }
+
+    private func stopsContent(proxy: ScrollViewProxy, now: Date) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             SectionHeader(title: "站牌", systemImage: "list.bullet",
                           trailing: "\(viewModel.stops.count) 站 · 點站牌定位地圖",
@@ -556,7 +598,7 @@ struct RouteView: View {
             ForEach(Array(viewModel.stops.enumerated()), id: \.element.id) { index, stop in
                 stopRow(stop, isFirst: index == 0,
                         isLast: index == viewModel.stops.count - 1,
-                        proxy: proxy)
+                        proxy: proxy, now: now)
             }
         }
         .padding(16)
@@ -564,8 +606,11 @@ struct RouteView: View {
     }
 
     private func stopRow(_ stop: BusStop, isFirst: Bool, isLast: Bool,
-                         proxy: ScrollViewProxy) -> some View {
+                         proxy: ScrollViewProxy, now: Date = Date()) -> some View {
         let eta = viewModel.eta(for: stop)
+        let etaElapsed = viewModel.etaFetchedAt.map {
+            max(0, now.timeIntervalSince($0))
+        } ?? 0
         let isSelected = selectedStopID == stop.id
         let isNearest = stop.id == nearestStop?.id
         let pin = CommutePin(
@@ -584,7 +629,7 @@ struct RouteView: View {
                 HStack(spacing: 12) {
                     timelineDot(isFirst: isFirst, isLast: isLast,
                                 isSelected: isSelected, isNearest: isNearest,
-                                arriving: eta?.isArrivingSoon == true)
+                                arriving: eta?.isArrivingSoon(elapsedSeconds: etaElapsed) == true)
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
                             Text(stop.name)
@@ -607,12 +652,12 @@ struct RouteView: View {
                             .lineLimit(1)
                     }
                     Spacer(minLength: 6)
-                    ETAPill(text: eta?.displayText(mode: etaMode) ?? "—", palette: palette)
+                    ETAPill(text: eta?.displayText(mode: etaMode, elapsedSeconds: etaElapsed) ?? "—", palette: palette)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("\(stop.name)，\(eta?.displayText(mode: etaMode) ?? "無即時資訊")，點按在地圖上定位")
+            .accessibilityLabel("\(stop.name)，\(eta?.displayText(mode: etaMode, elapsedSeconds: etaElapsed) ?? "無即時資訊")，點按在地圖上定位")
 
             if liveActivityEnabled && eta?.arrivalDate != nil {
                 Button {

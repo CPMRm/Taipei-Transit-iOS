@@ -64,14 +64,14 @@ actor RequestGate {
     }
 }
 
-/// 公車 API：透過既有 Cloudflare Worker（bus-api-tw）proxy 呼叫 TDX。
+/// 公車 API：透過既有 Cloudflare Worker（transit-bus-api-tw，App 專用金鑰）proxy 呼叫 TDX。
 /// 即時資料（ETA／車輛）不快取，每次顯示／刷新都真的打 API；
 /// 快取只用在靜態資料（路線／站序／班表）並設 TTL。
 /// Worker 目前只回 CORS header、不擋無 Origin 的請求，原生 App 不受 CORS 限制可直接呼叫；
 /// 仍帶自訂 header 預留日後 Worker 端識別 / 放行 App 流量用。
 struct APIClient {
     static let shared = APIClient()
-    private let baseURL = "https://bus-api-tw.rmcpmstore.workers.dev/api/bus"
+    private let baseURL = "https://transit-bus-api-tw.rmcpmstore.workers.dev/api/bus"
 
     enum APIError: LocalizedError {
         case badURL
@@ -137,7 +137,7 @@ struct APIClient {
                                      select: String? = nil,
                                      priority: RequestPriority = .normal,
                                      timeout: TimeInterval = 15,
-                                     maxRetries: Int = 2) async throws -> [T] {
+                                     maxRetries: Int = 1) async throws -> [T] {
         var urlString = "\(baseURL)/\(resource)/City/\(city.rawValue)?$format=JSON"
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
         if let filter {
@@ -474,17 +474,62 @@ struct APIClient {
                         city: city, filter: exactFilter(routeName),
                         priority: priority,
                         timeout: priority == .low ? 10 : 15,
-                        maxRetries: priority == .low ? 1 : 2)
+                        maxRetries: 1)
     }
 
+    // 即時資料 App 端共用快取 60 秒：通勤卡、首頁、路線頁同路線同城市
+    // 60 秒內只打一次 Worker（TDX 免費每把金鑰每分鐘只允許 5 次）。
+    // ETA 回傳時依快取年齡扣掉 EstimateTime，顯示不會倒退。
+    private struct LiveCacheEntry<T> {
+        let value: [T]
+        let fetchedAt: Date
+    }
+    private static var etaCache: [String: LiveCacheEntry<ETAEntry>] = [:]
+    private static var vehicleCache: [String: LiveCacheEntry<VehiclePosition>] = [:]
+    private static let liveCacheTTL: TimeInterval = 60
+
     func eta(routeName: String, city: City) async throws -> [ETAEntry] {
-        try await fetch([ETAEntry].self, resource: "EstimatedTimeOfArrival",
-                        city: city, filter: exactFilter(routeName))
+        let key = "\(city.rawValue)|\(routeName)"
+        Self.cacheLock.lock()
+        let cached = Self.etaCache[key]
+        Self.cacheLock.unlock()
+        if let cached {
+            let age = Date().timeIntervalSince(cached.fetchedAt)
+            if age < Self.liveCacheTTL {
+                return cached.value.map { entry in
+                    var adjusted = entry
+                    if let seconds = adjusted.EstimateTime {
+                        adjusted.EstimateTime = max(0, seconds - Int(age))
+                    }
+                    return adjusted
+                }
+            }
+        }
+        // Worker 已做 429 退避重試，App 端最多再重試 1 次，避免放大
+        let entries = try await fetch([ETAEntry].self, resource: "EstimatedTimeOfArrival",
+                                      city: city, filter: exactFilter(routeName),
+                                      maxRetries: 1)
+        Self.cacheLock.lock()
+        Self.etaCache[key] = LiveCacheEntry(value: entries, fetchedAt: Date())
+        Self.cacheLock.unlock()
+        return entries
     }
 
     func vehicles(routeName: String, city: City) async throws -> [VehiclePosition] {
-        try await fetch([VehiclePosition].self, resource: "RealTimeByFrequency",
-                        city: city, filter: exactFilter(routeName))
+        let key = "\(city.rawValue)|\(routeName)"
+        Self.cacheLock.lock()
+        let cached = Self.vehicleCache[key]
+        Self.cacheLock.unlock()
+        if let cached, Date().timeIntervalSince(cached.fetchedAt) < Self.liveCacheTTL {
+            return cached.value
+        }
+        let entries = try await fetch([VehiclePosition].self, resource: "RealTimeByFrequency",
+                                      city: city, filter: exactFilter(routeName),
+                                      maxRetries: 1)
+        Self.cacheLock.lock()
+        Self.vehicleCache[key] = LiveCacheEntry(value: entries, fetchedAt: Date())
+        Self.cacheLock.unlock()
+        return entries
     }
 
     func shapes(routeName: String, city: City) async throws -> [ShapeEntry] {
@@ -666,11 +711,12 @@ struct APIClient {
                 pairs.append((stopID, city))
             }
         }
-        // 分批查詢（每批 8 個並發），避免一次大量請求觸發 TDX rate limit
-        let limited = Array(pairs.prefix(40))
+        // TDX 免費每把金鑰每分鐘只允許 5 次：看板最多查 8 個 StopID、
+        // 每批 2 個循序分批（Worker 端另有 60 秒快取承接重複刷新）
+        let limited = Array(pairs.prefix(8))
         var all: [ETAEntry] = []
-        for batchStart in stride(from: 0, to: limited.count, by: 8) {
-            let batch = Array(limited[batchStart..<min(batchStart + 8, limited.count)])
+        for batchStart in stride(from: 0, to: limited.count, by: 2) {
+            let batch = Array(limited[batchStart..<min(batchStart + 2, limited.count)])
             let batchResults = await withTaskGroup(of: [ETAEntry].self) { group in
                 for pair in batch {
                     group.addTask {
@@ -710,6 +756,8 @@ struct APIClient {
         cacheLock.lock()
         cache.removeAll()
         searchCache.removeAll()
+        etaCache.removeAll()
+        vehicleCache.removeAll()
         cacheLock.unlock()
         UserDefaults.standard.removeObject(forKey: diskSearchCacheKey)
     }
@@ -717,7 +765,7 @@ struct APIClient {
     /// 連線預熱：App 啟動後背景對兩個 Worker 打 /health 建立 TLS 連線，
     /// 第一次搜尋/查詢不用等握手。失敗忽略、不擋 UI、不經節流閘門。
     static func prewarmConnections() {
-        for urlString in ["https://bus-api-tw.rmcpmstore.workers.dev/health",
+        for urlString in ["https://transit-bus-api-tw.rmcpmstore.workers.dev/health",
                           "https://metro-bike-api-tw.rmcpmstore.workers.dev/health"] {
             guard let url = URL(string: urlString) else { continue }
             var request = URLRequest(url: url)
@@ -729,9 +777,9 @@ struct APIClient {
         }
     }
 
-    /// 設定頁 API 連線狀態檢查（bus-api-tw /health）
+    /// 設定頁 API 連線狀態檢查（transit-bus-api-tw /health）
     func healthCheck() async -> Bool {
-        guard let url = URL(string: "https://bus-api-tw.rmcpmstore.workers.dev/health") else {
+        guard let url = URL(string: "https://transit-bus-api-tw.rmcpmstore.workers.dev/health") else {
             return false
         }
         var request = URLRequest(url: url)

@@ -14,7 +14,7 @@ struct DashboardView: View {
     @AppStorage(SettingsKeys.homeShowMetro) private var showMetro = true
     @AppStorage(SettingsKeys.homeShowBike) private var showBike = true
     @AppStorage(SettingsKeys.homeShowAlerts) private var showAlerts = true
-    @AppStorage(SettingsKeys.refreshIntervalSeconds) private var refreshInterval = 15
+    @AppStorage(SettingsKeys.refreshIntervalSeconds) private var refreshInterval = 30
     @AppStorage(SettingsKeys.nearbyRadiusMeters) private var nearbyRadius = 500
     @AppStorage(SettingsKeys.bikeLowThreshold) private var bikeLowThreshold = 2
     @AppStorage(SettingsKeys.etaDisplayMode) private var etaDisplayRaw = ETADisplayMode.minutes.rawValue
@@ -37,6 +37,7 @@ struct DashboardView: View {
     @State private var alertsExpanded = false
     @State private var liveActivityMessage: String?
     @State private var lastUpdated: Date?
+    @State private var hasLoadedOnce = false
 
     private var etaMode: ETADisplayMode {
         ETADisplayMode(rawValue: etaDisplayRaw) ?? .minutes
@@ -97,16 +98,23 @@ struct DashboardView: View {
                 BikeStationView(station: station)
             }
             .refreshable { await loadAll() }
-            .task {
-                locationManager.requestIfNeeded()
-                await loadAll()
-            }
             .task(id: locationKey) {
-                if locationManager.location != nil {
+                // 背景分頁不因位置更新打 API
+                if selectedTab == .home, locationManager.location != nil {
                     await loadNearby()
                 }
             }
-            .task(id: refreshInterval) {
+            .task(id: "\(selectedTab == .home)-\(refreshInterval)") {
+                // 只有首頁被選取時才載入/自動刷新；切回來立即更新一次
+                guard selectedTab == .home else { return }
+                locationManager.requestIfNeeded()
+                if hasLoadedOnce {
+                    await loadPinETA()
+                    await loadNearby()
+                } else {
+                    hasLoadedOnce = true
+                    await loadAll()
+                }
                 await refreshLoop(intervalSeconds: refreshInterval) {
                     await loadPinETA()
                     await loadNearby()

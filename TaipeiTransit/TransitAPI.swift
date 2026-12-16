@@ -4,7 +4,8 @@ import CoreLocation
 // MARK: - 捷運 / YouBike API（metro-bike-api-tw Worker）
 //
 // 資料新鮮原則（Chang 要求「抓 API 比較穩」）：
-// - 即時資料（LiveBoard、通告）不快取，每次顯示／刷新都打 API；
+// - 即時資料（LiveBoard 60 秒、通告 10 分鐘、YouBike 車數 60 秒）短快取，
+//   TDX 免費每把金鑰每分鐘只允許 5 次，不能每次顯示都打 API；
 //   YouBike 車數加 45 秒 in-memory 快取避免短時間重複打撞限流（設定頁清快取可清掉），
 //   抓不到就丟錯給畫面顯示錯誤＋重試，不拿舊資料假裝最新（車數快取過期且重抓失敗時
 //   才退回上一份並靠資料時間標示）。
@@ -421,7 +422,7 @@ struct TransitAPI {
     private func fetchData(path: String, filter: String? = nil,
                            spatial: String? = nil, select: String? = nil,
                            ttl: TimeInterval?,
-                           maxRetries: Int = 2,
+                           maxRetries: Int = 1,
                            priority: RequestPriority = .normal,
                            timeout: TimeInterval = 15) async throws -> Data {
         var urlString = "\(baseURL)\(path)?$format=JSON"
@@ -498,7 +499,7 @@ struct TransitAPI {
                                      filter: String? = nil, spatial: String? = nil,
                                      select: String? = nil,
                                      ttl: TimeInterval?,
-                                     maxRetries: Int = 2,
+                                     maxRetries: Int = 1,
                                      priority: RequestPriority = .normal,
                                      timeout: TimeInterval = 15) async throws -> [T] {
         let data = try await fetchData(path: path, filter: filter, spatial: spatial,
@@ -662,7 +663,7 @@ struct TransitAPI {
             liveBoard = (try? await fetch([LiveBoardEntry].self,
                                           path: "/metro/LiveBoard/TRTC",
                                           filter: "StationID eq '\(stationID)'",
-                                          ttl: nil)) ?? []
+                                          ttl: 60)) ?? []
         }
 
         let now = Date()
@@ -755,7 +756,7 @@ struct TransitAPI {
         var hadSuccess = false
         for system in MetroSystem.allCases {
             do {
-                let data = try await fetchData(path: "/metro/Alert/\(system.rawValue)", ttl: nil,
+                let data = try await fetchData(path: "/metro/Alert/\(system.rawValue)", ttl: 10 * 60,
                                                maxRetries: 1, priority: .low, timeout: 10)
                 let entries: [MetroAlertEntry]
                 if let array = try? JSONDecoder().decode([MetroAlertEntry].self, from: data) {
@@ -974,7 +975,7 @@ struct TransitAPI {
         var fetchedAt: Date
     }
     private static var availabilityCache: [String: AvailabilityCacheEntry] = [:]
-    private static let availabilityCacheTTL: TimeInterval = 45
+    private static let availabilityCacheTTL: TimeInterval = 60
 
     /// 即時車數：45 秒內同站不重複打 API。
     /// 批次每批最多 8 站循序查（線上 Worker 的 or-filter 上限實測低於 24，
@@ -1023,7 +1024,7 @@ struct TransitAPI {
                     [BikeAvailabilityEntry].self,
                     path: "/bike/Availability/City/\(city.rawValue)",
                     filter: filter, select: Self.bikeAvailabilitySelect,
-                    ttl: nil, maxRetries: 3)
+                    ttl: nil, maxRetries: 1)
                 let now = Date()
                 Self.cacheLock.lock()
                 for entry in entries {

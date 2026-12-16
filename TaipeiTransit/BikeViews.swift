@@ -105,11 +105,12 @@ private enum BikeCountMode: String, CaseIterable, Identifiable {
 }
 
 struct BikeHomeView: View {
+    @Environment(\.activeTab) private var activeTab
     @Environment(\.palette) private var palette
     @EnvironmentObject private var store: UserStore
     @EnvironmentObject private var locationManager: LocationManager
     @Environment(\.openURL) private var openURL
-    @AppStorage(SettingsKeys.refreshIntervalSeconds) private var refreshInterval = 15
+    @AppStorage(SettingsKeys.refreshIntervalSeconds) private var refreshInterval = 30
     @AppStorage(SettingsKeys.nearbyRadiusMeters) private var nearbyRadius = 500
     @AppStorage(SettingsKeys.bikeLowThreshold) private var bikeLowThreshold = 2
 
@@ -130,6 +131,7 @@ struct BikeHomeView: View {
     @State private var countMode: BikeCountMode = .rent
     @State private var camera: MapCameraPosition = .automatic
     @State private var selectedStation: BikeStation?
+    @State private var hasLoadedOnce = false
 
     private var isSearching: Bool {
         !displayedKeyword.trimmingCharacters(in: .whitespaces).isEmpty
@@ -185,11 +187,20 @@ struct BikeHomeView: View {
                 await loadNearby()
                 await refreshAvailability()
             }
-            .task {
+            .task(id: "\(activeTab == .bike)-\(refreshInterval)") {
+                // 只有 YouBike 分頁被選取時才載入/自動刷新；切回來立即更新一次
+                guard activeTab == .bike else { return }
                 locationManager.requestIfNeeded()
-                centerMapOnUser()
+                if !hasLoadedOnce {
+                    hasLoadedOnce = true
+                    centerMapOnUser()
+                }
                 await loadNearby()
                 await refreshAvailability()
+                await refreshLoop(intervalSeconds: refreshInterval) {
+                    await loadNearby()
+                    await refreshAvailability()
+                }
             }
             .task(id: keyword) {
                 try? await Task.sleep(nanoseconds: 200_000_000)
@@ -201,15 +212,9 @@ struct BikeHomeView: View {
                 }
             }
             .task(id: locationKey) {
-                if locationManager.location != nil {
+                if activeTab == .bike, locationManager.location != nil {
                     centerMapOnUser()
                     await loadNearby()
-                }
-            }
-            .task(id: refreshInterval) {
-                await refreshLoop(intervalSeconds: refreshInterval) {
-                    await loadNearby()
-                    await refreshAvailability()
                 }
             }
         }
@@ -703,7 +708,7 @@ struct BikeStationView: View {
 
     @Environment(\.palette) private var palette
     @EnvironmentObject private var store: UserStore
-    @AppStorage(SettingsKeys.refreshIntervalSeconds) private var refreshInterval = 15
+    @AppStorage(SettingsKeys.refreshIntervalSeconds) private var refreshInterval = 30
     @AppStorage(SettingsKeys.bikeLowThreshold) private var bikeLowThreshold = 2
 
     @State private var availability: BikeAvailability?
@@ -711,6 +716,7 @@ struct BikeStationView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var lastUpdated: Date?
+    @State private var isVisible = false
 
     var body: some View {
         ScrollView {
@@ -738,7 +744,11 @@ struct BikeStationView: View {
             await loadAvailability()
             await loadNearestMetro()
         }
-        .task(id: refreshInterval) {
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
+        .task(id: "\(isVisible)-\(refreshInterval)") {
+            guard isVisible else { return }
+            if availability != nil { await loadAvailability() }
             await refreshLoop(intervalSeconds: refreshInterval) {
                 await loadAvailability()
             }

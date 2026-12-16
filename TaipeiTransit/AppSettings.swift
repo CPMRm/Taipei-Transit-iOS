@@ -37,7 +37,7 @@ enum SettingsKeys {
             homeShowMetro: true,
             homeShowBike: true,
             homeShowAlerts: true,
-            refreshIntervalSeconds: 15,
+            refreshIntervalSeconds: 30,
             nearbyRadiusMeters: 500,
             bikeLowThreshold: 2,
             etaDisplayMode: ETADisplayMode.minutes.rawValue,
@@ -169,12 +169,29 @@ enum ETADisplayMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// 目前選取分頁（RootView 注入）：背景分頁的自動刷新必須停掉，
+/// 否則 TabView 各分頁 refreshLoop 同時打 API、自己打爆 TDX 瞬間限流。
+private struct ActiveTabKey: EnvironmentKey {
+    static let defaultValue: AppTab = .home
+}
+
+extension EnvironmentValues {
+    var activeTab: AppTab {
+        get { self[ActiveTabKey.self] }
+        set { self[ActiveTabKey.self] = newValue }
+    }
+}
+
 /// 自動更新迴圈：interval 秒打一次；0 = 關閉（不打 API，改設定後由 .task(id:) 重啟）。
-/// 即時資料每次都真的打 API，不拿舊快取假裝最新。
+/// 呼叫端必須以 activeTab / 可見狀態當 .task(id:) 並 guard，
+/// 切走分頁時 task 被取消、迴圈停止；切回來立即更新一次再進迴圈。
 func refreshLoop(intervalSeconds: Int, action: () async -> Void) async {
     guard intervalSeconds > 0 else { return }
+    // 下限 30 秒：TDX 基礎會員每把金鑰每分鐘只允許 5 次，
+    // 舊版存的 15 秒設定也要被夾住，不能再打爆限流。
+    let interval = max(30, intervalSeconds)
     while !Task.isCancelled {
-        try? await Task.sleep(nanoseconds: UInt64(intervalSeconds) * 1_000_000_000)
+        try? await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
         if Task.isCancelled { break }
         await action()
     }

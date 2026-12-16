@@ -102,7 +102,7 @@ struct RouteMapView: View {
             }
         }
         .onChange(of: vehiclesSignature) { _, _ in
-            // 15 秒刷新車輛位置後，用目前可視範圍重算畫面外車數
+            // 車輛位置刷新後，用目前可視範圍重算畫面外車數
             if let visibleRegion {
                 reportOffscreenVehicleCount(region: visibleRegion)
             }

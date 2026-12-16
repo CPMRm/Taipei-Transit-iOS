@@ -13,6 +13,7 @@ struct MetroLineDestination: Hashable {
 
 struct MetroHomeView: View {
     @Binding var deepLinkGroup: MetroStationGroup?
+    @Environment(\.activeTab) private var activeTab
     @Environment(\.palette) private var palette
     @EnvironmentObject private var store: UserStore
 
@@ -76,7 +77,11 @@ struct MetroHomeView: View {
                 navigationPath.append(group)
                 deepLinkGroup = nil
             }
-            .task { await load() }
+            .task(id: activeTab == .metro) {
+                // 背景分頁不預載站名清單；切到捷運分頁才載（靜態清單有快取）
+                guard activeTab == .metro else { return }
+                await load()
+            }
             .task(id: keyword) {
                 // 本機搜尋也要 debounce，避免打字中途閃爍；舊查詢自動取消不蓋新結果
                 try? await Task.sleep(nanoseconds: 200_000_000)
@@ -389,7 +394,7 @@ struct MetroStationView: View {
 
     @Environment(\.palette) private var palette
     @EnvironmentObject private var store: UserStore
-    @AppStorage(SettingsKeys.refreshIntervalSeconds) private var refreshInterval = 15
+    @AppStorage(SettingsKeys.refreshIntervalSeconds) private var refreshInterval = 30
     @AppStorage(SettingsKeys.nearbyRadiusMeters) private var nearbyRadius = 500
     @AppStorage(SettingsKeys.metroNextCount) private var metroNextCount = 3
     @AppStorage(SettingsKeys.bikeLowThreshold) private var bikeLowThreshold = 2
@@ -407,6 +412,7 @@ struct MetroStationView: View {
     @State private var bikesAvailabilityFailed = false
     @State private var liveActivityMessage: String?
     @State private var lastUpdated: Date?
+    @State private var isVisible = false
 
     private var station: MetroStation {
         group.stations.first { $0.id == selectedStationID } ?? group.stations[0]
@@ -443,7 +449,12 @@ struct MetroStationView: View {
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await loadAll() }
         .task(id: station.id) { await loadAll() }
-        .task(id: "\(station.id)-\(refreshInterval)-\(metroNextCount)") {
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
+        .task(id: "\(station.id)-\(isVisible)-\(refreshInterval)-\(metroNextCount)") {
+            // 切走分頁/離開站頁停掉自動刷新；回來立即更新一次
+            guard isVisible else { return }
+            if !nextTrains.isEmpty { await loadNextTrains() }
             await refreshLoop(intervalSeconds: refreshInterval) {
                 await loadNextTrains()
             }

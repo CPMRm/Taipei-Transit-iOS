@@ -5,6 +5,7 @@ import CoreLocation
 /// 通勤卡、附近站牌、站牌看板），搜尋穩定不退回舊作法。
 struct BusHomeView: View {
     @Binding var deepLinkDestination: RouteDestination?
+    @Environment(\.activeTab) private var activeTab
     @Environment(\.palette) private var palette
     @EnvironmentObject private var store: UserStore
     @EnvironmentObject private var locationManager: LocationManager
@@ -15,7 +16,7 @@ struct BusHomeView: View {
     @State private var isSearching = false
     @State private var errorMessage: String?
     @State private var pinETA: [String: String] = [:]
-    @AppStorage(SettingsKeys.refreshIntervalSeconds) private var refreshInterval = 15
+    @AppStorage(SettingsKeys.refreshIntervalSeconds) private var refreshInterval = 30
     @AppStorage(SettingsKeys.nearbyRadiusMeters) private var nearbyRadius = 500
     @AppStorage(SettingsKeys.etaDisplayMode) private var etaDisplayRaw = ETADisplayMode.minutes.rawValue
     @AppStorage(SettingsKeys.liveActivityEnabled) private var liveActivityEnabled = true
@@ -129,8 +130,8 @@ struct BusHomeView: View {
                 await search()
             }
             .task(id: locationKey) {
-                // 位置到位後才排背景載入（延後啟動，不跟搜尋/通勤搶）
-                if locationManager.location != nil && !nearbyLoaded && !isSearching {
+                // 位置到位後才排背景載入（延後啟動，不跟搜尋/通勤搶）；背景分頁不排
+                if activeTab == .bus && locationManager.location != nil && !nearbyLoaded && !isSearching {
                     scheduleBackgroundLoads()
                 }
             }
@@ -142,14 +143,15 @@ struct BusHomeView: View {
                 navigationPath.append(destination)
                 deepLinkDestination = nil
             }
-            .task {
-                // 進頁先載通勤卡，附近站牌與通告延後循序載入，不要同時間全打
+            .task(id: "\(activeTab == .bus)-\(refreshInterval)") {
+                // 只有公車分頁被選取時才載通勤卡/自動刷新（避免與首頁重複打 pin ETA）；
+                // 切回來立即更新一次，附近站牌與通告延後循序載入
+                guard activeTab == .bus else { return }
                 locationManager.requestIfNeeded()
                 await loadPinETA()
+                // 已載入的附近站牌/通告不會重打（schedule 內有 loaded 把關），
+                // 第一次失敗的切回來會補載
                 scheduleBackgroundLoads()
-            }
-            .task(id: refreshInterval) {
-                // 通勤卡片 ETA 依設定間隔更新（即時資料每次打 API）
                 await refreshLoop(intervalSeconds: refreshInterval) {
                     await loadPinETA()
                 }

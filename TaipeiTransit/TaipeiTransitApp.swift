@@ -76,6 +76,7 @@ private struct RootView: View {
                            accentTheme: accentTheme).accent)
         .environment(\.palette, Palette.make(mode: mode, colorScheme: colorScheme,
                                              accentTheme: accentTheme))
+        .environment(\.activeTab, selectedTab)
         .onOpenURL { url in
             handleDeepLink(url)
         }

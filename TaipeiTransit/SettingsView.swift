@@ -12,7 +12,7 @@ struct SettingsView: View {
     @AppStorage(SettingsKeys.homeShowMetro) private var homeShowMetro = true
     @AppStorage(SettingsKeys.homeShowBike) private var homeShowBike = true
     @AppStorage(SettingsKeys.homeShowAlerts) private var homeShowAlerts = true
-    @AppStorage(SettingsKeys.refreshIntervalSeconds) private var refreshInterval = 15
+    @AppStorage(SettingsKeys.refreshIntervalSeconds) private var refreshInterval = 30
     @AppStorage(SettingsKeys.nearbyRadiusMeters) private var nearbyRadius = 500
     @AppStorage(SettingsKeys.bikeLowThreshold) private var bikeLowThreshold = 2
     @AppStorage(SettingsKeys.etaDisplayMode) private var etaDisplayRaw = ETADisplayMode.minutes.rawValue
@@ -47,6 +47,10 @@ struct SettingsView: View {
                 .padding(.bottom, 32)
             }
             .background(AmbientBackground(palette: palette))
+            .onAppear {
+                // 舊版存的 15 秒刷新已低於 TDX 免費上限，遷移到 30 秒
+                if refreshInterval > 0 && refreshInterval < 30 { refreshInterval = 30 }
+            }
             .navigationTitle("設定")
             .navigationBarTitleDisplayMode(.large)
             .confirmationDialog("清除所有收藏？", isPresented: $showClearFavoritesConfirm,
@@ -222,7 +226,6 @@ struct SettingsView: View {
                 settingRow(title: "自動更新間隔",
                            detail: "到站時間、下一班、車數重新抓取的頻率") {
                     Picker("自動更新間隔", selection: $refreshInterval) {
-                        Text("15 秒").tag(15)
                         Text("30 秒").tag(30)
                         Text("60 秒").tag(60)
                         Text("關閉").tag(0)

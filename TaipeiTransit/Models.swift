@@ -228,10 +228,13 @@ struct ETAEntry: Decodable {
     var displayText: String { displayText(mode: .minutes) }
 
     /// 與網站一致的狀態文字對應；mode 由設定「ETA 顯示方式」決定
-    func displayText(mode: ETADisplayMode) -> String {
+    /// elapsedSeconds：資料抓回來後經過的秒數，顯示時本地遞減推估，
+    /// 刷新間隔拉長到 30-60 秒也不用打 API 就能讓分鐘數往下走。
+    func displayText(mode: ETADisplayMode, elapsedSeconds: Double = 0) -> String {
         switch StopStatus ?? 0 {
         case 0:
-            guard let seconds = EstimateTime else { return "—" }
+            guard let raw = EstimateTime else { return "—" }
+            let seconds = max(0, raw - Int(elapsedSeconds))
             if seconds < 60 { return "進站中" }
             if mode == .clock {
                 let arrival = Date().addingTimeInterval(TimeInterval(seconds))
@@ -253,8 +256,11 @@ struct ETAEntry: Decodable {
         }
     }
 
-    var isArrivingSoon: Bool {
-        (StopStatus ?? 0) == 0 && (EstimateTime ?? Int.max) < 180
+    var isArrivingSoon: Bool { isArrivingSoon(elapsedSeconds: 0) }
+
+    func isArrivingSoon(elapsedSeconds: Double) -> Bool {
+        (StopStatus ?? 0) == 0
+            && (EstimateTime ?? Int.max) - Int(elapsedSeconds) < 180
     }
 
     static func hhmm(from iso: String) -> String? {

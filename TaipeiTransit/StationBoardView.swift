@@ -14,7 +14,8 @@ struct StationBoardView: View {
     @State private var derivedDirectionLabel: String?
     @State private var isLoading = true
     @State private var lastUpdated: Date?
-    @AppStorage(SettingsKeys.refreshIntervalSeconds) private var refreshInterval = 15
+    @State private var isVisible = false
+    @AppStorage(SettingsKeys.refreshIntervalSeconds) private var refreshInterval = 30
     @AppStorage(SettingsKeys.etaDisplayMode) private var etaDisplayRaw = ETADisplayMode.minutes.rawValue
 
     private var etaMode: ETADisplayMode {
@@ -90,7 +91,10 @@ struct StationBoardView: View {
                 }
             }
             .task { await load() }
-            .task(id: refreshInterval) {
+            .onAppear { isVisible = true }
+            .onDisappear { isVisible = false }
+            .task(id: "\(isVisible)-\(refreshInterval)") {
+                guard isVisible else { return }
                 await refreshLoop(intervalSeconds: refreshInterval) {
                     await load()
                 }
